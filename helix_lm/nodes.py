@@ -68,23 +68,20 @@ class HeteroNode(nn.Module):
         raise NotImplementedError
 
 
-class ErrorCorrectingMultiScaleAttnNode(HeteroNode):
-    """
-    Three-path attention with learned consensus and logical error correction.
+class _ECMSAMemoryBase(HeteroNode):
+    """Shared fixed-block compressed-memory machinery.
 
-    Architecture (causal, mask-aware, multi-view):
-      - Local causal window attention   -> [B, T, D]
-      - Coarse causal window attention   -> [B, T, D]
-      - Compressed branch:
-          V independent views, each:
-            down-proj -> causal prefix compress (K positions) ->
-            causal compressed attention -> causal expand -> up-proj
-          internal consensus across V views -> [B, T, D]
-      - External tokenwise consensus across (local, coarse, compressed)
-      - Gated causal correction
-      - Gated residual merge with original input
-      (NO output FFN -- the graph owns FFN via SwiGLU)
+    compressed_windows = number of memory slots m.
+    compressed_views   = independent memory-read views V.
+    compressed_stride  = optional block width W; defaults to local_window.
+
+    The memory scan is sequential only over ceil(T / W) blocks. All summary
+    pooling is block-parallel, and all memory reads are batched after the scan.
+    A block reads memory written strictly before that block. Its own summary is
+    written only afterwards, so no within-block future information can enter.
     """
+
+    CONTENT_MEMORY_READ = True
 
     def __init__(
         self,
@@ -92,21 +89,20 @@ class ErrorCorrectingMultiScaleAttnNode(HeteroNode):
         n_heads: int,
         local_window: int = 64,
         coarse_window: int = 128,
-        compressed_windows: int = 8,          # K: temporal compressed positions
-        compressed_views: int = 8,            # V: independent compressed kernels
-        compressed_dim: Optional[int] = None, # Dc: bottleneck width
+        compressed_windows: int = 8,
+        compressed_views: int = 8,
+        compressed_dim: Optional[int] = None,
         compressed_heads: Optional[int] = None,
         corrector_dim: Optional[int] = None,
         consensus_type: str = "cosine",
         corrector_type: str = "ffn",
         dropout: float = 0.0,
         attn_dropout: float = 0.0,
-        strict_nan_check: bool = False,       # Issue 1: raise on corrupt NaN
-        sliding_windows: bool = False,        # C7: causal sliding local/coarse windows
-        compressed_stride: Optional[int] = None,  # C7: fixed-stride compressed boundaries
-        use_rope: bool = False,               # apply RoPE to q/k in every attention path
+        strict_nan_check: bool = False,
+        sliding_windows: bool = False,
+        compressed_stride: Optional[int] = None,
+        use_rope: bool = False,
         rope_theta: float = 10000.0,
-        # Deprecated: kept for config compatibility, ignored.
         output_ffn_dim: Optional[int] = None,
     ):
         super().__init__(d_model)
@@ -114,120 +110,165 @@ class ErrorCorrectingMultiScaleAttnNode(HeteroNode):
             raise ValueError(f"d_model ({d_model}) must be divisible by n_heads ({n_heads})")
         if local_window <= 0 or coarse_window <= 0:
             raise ValueError("local_window and coarse_window must be positive")
-        if compressed_windows <= 0:
-            raise ValueError("compressed_windows (K) must be positive")
-        if compressed_views <= 0:
-            raise ValueError("compressed_views (V) must be positive")
+        if compressed_windows <= 0 or compressed_views <= 0:
+            raise ValueError("compressed_windows and compressed_views must be positive")
+        if corrector_type.lower() != "ffn":
+            raise ValueError("These O(T) variants support corrector_type='ffn' only")
 
         self.n_heads = n_heads
         self.head_dim = d_model // n_heads
+        self.local_window = int(local_window)
+        self.coarse_window = int(coarse_window)
+        self.compressed_windows = int(compressed_windows)  # memory slots m
+        self.compressed_views = int(compressed_views)      # read views V
+        self.memory_slots = int(compressed_windows)
+        self.memory_block = int(compressed_stride) if compressed_stride is not None else int(local_window)
+        if self.memory_block <= 0:
+            raise ValueError("compressed_stride must be positive when supplied")
+        self.compressed_stride = compressed_stride
+        # Accepted for config compatibility. Strategy 1 is always exact-sliding;
+        # Strategy 2 is always block-causal with a strictly lagged memory.
+        self.sliding_windows = bool(sliding_windows)
+        self.strict_nan_check = bool(strict_nan_check)
+        self.use_rope = bool(use_rope)
+        self.rope_theta = float(rope_theta)
 
-        self.local_window = local_window
-        self.coarse_window = coarse_window
-        self.compressed_windows = compressed_windows   # K
-        self.compressed_views = compressed_views       # V
-
-        Dc = compressed_dim if compressed_dim is not None else d_model // 2
-        if Dc <= 0:
-            raise ValueError("compressed_dim (Dc) must be positive")
+        Dc = compressed_dim if compressed_dim is not None else max(1, d_model // 2)
         c_heads = compressed_heads if compressed_heads is not None else max(1, n_heads // 2)
+        if Dc <= 0:
+            raise ValueError("compressed_dim must be positive")
         if Dc % c_heads != 0:
             c_heads = 1
         self.compressed_dim = Dc
         self.compressed_heads = c_heads
         self.compressed_head_dim = Dc // c_heads
 
-        # Issue 1: strict NaN detection is opt-in (default: non-raising, training-stable)
-        self.strict_nan_check = bool(strict_nan_check)
-        # C7 (both default off: no new parameters, identical behaviour).
-        self.sliding_windows = bool(sliding_windows)
-        if compressed_stride is not None and int(compressed_stride) <= 0:
-            raise ValueError("compressed_stride must be positive")
-        self.compressed_stride = int(compressed_stride) if compressed_stride is not None else None
-        self.use_rope = bool(use_rope)
-        self.rope_theta = float(rope_theta)
-
-        # Layer 1: shared QKV + output projection for local/coarse windowed attention
+        # Exact-local attention in Strategy 1; conditioned block MHA in Strategy 2.
         self.qkv_proj = nn.Linear(d_model, 3 * d_model)
         self.out_proj = nn.Linear(d_model, d_model)
 
-        # Compressed branch: V independent views
-        self.view_down = nn.ModuleList([nn.Linear(d_model, Dc) for _ in range(compressed_views)])
-        self.view_qkv = nn.ModuleList([nn.Linear(Dc, 3 * Dc) for _ in range(compressed_views)])
-        self.view_out = nn.ModuleList([nn.Linear(Dc, Dc) for _ in range(compressed_views)])
-        self.view_up = nn.ModuleList([nn.Linear(Dc, d_model) for _ in range(compressed_views)])
+        # Shared tokenwise down-projection and learned Perceiver-style block pool.
+        self.memory_in = nn.Linear(d_model, Dc)
+        self.pool_query = nn.Parameter(torch.empty(self.memory_slots, Dc))
+        self.pool_kv = nn.Linear(Dc, 2 * Dc)
+        self.pool_out = nn.Linear(Dc, Dc)
 
-        # Layer 2: external consensus across (local, coarse, compressed)
+        # Fixed-slot recurrent memory update. Weights are shared across blocks.
+        self.update_q = nn.Linear(Dc, Dc)
+        self.update_kv = nn.Linear(Dc, 2 * Dc)
+        self.update_out = nn.Linear(Dc, Dc)
+        self.update_gate = nn.Linear(2 * Dc, Dc)
+        self.memory_norm = RMSNorm(Dc)
+
+        # V independent content-addressed reads from the same memory bank.
+        self.read_q = nn.ModuleList([nn.Linear(Dc, Dc) for _ in range(self.compressed_views)])
+        self.read_kv = nn.ModuleList([nn.Linear(Dc, 2 * Dc) for _ in range(self.compressed_views)])
+        self.read_out = nn.ModuleList([nn.Linear(Dc, Dc) for _ in range(self.compressed_views)])
+        self.view_up = nn.ModuleList([nn.Linear(Dc, d_model) for _ in range(self.compressed_views)])
+        if not self.CONTENT_MEMORY_READ:
+            # Strategy 2: position-dependent, not token-content-dependent, reads.
+            self.read_queries = nn.ParameterList([
+                nn.Parameter(torch.empty(self.memory_block, Dc))
+                for _ in range(self.compressed_views)
+            ])
+            self.memory_fusion_gate = nn.Linear(2 * d_model, 1)
+            self.memory_fusion_norm = RMSNorm(d_model)
+            self.block_output_norm = RMSNorm(d_model)
+
         self.consensus_type = consensus_type.lower()
-        if self.consensus_type == "mha":
-            self.cross_view_attn = nn.MultiheadAttention(
-                d_model, n_heads, dropout=attn_dropout, batch_first=True
-            )
-            self.cross_view_norm = RMSNorm(d_model)
-        elif self.consensus_type == "cosine":
-            self.consensus_temp = nn.Parameter(torch.ones(1))
-            self.consensus_norm = RMSNorm(d_model)
-        else:
+        if self.consensus_type not in {"cosine", "mha"}:
             raise ValueError(f"Unknown consensus_type: {consensus_type}")
-
-        # Internal compressed-view consensus (tokenwise cosine across V views)
-        self.view_consensus_temp = nn.Parameter(torch.ones(1))
-        self.view_consensus_norm = RMSNorm(d_model)
-
-        # Layer 3: correction
-        self.corrector_type = corrector_type.lower()
-        corrector_hidden = corrector_dim if corrector_dim is not None else d_model // 2
-
-        if self.corrector_type == "ffn":
-            self.corrector = nn.Sequential(
-                nn.Linear(d_model * 2, corrector_hidden),
-                nn.GELU(),
-                nn.Dropout(dropout),
-                nn.Linear(corrector_hidden, d_model),
-            )
-        elif self.corrector_type == "attn":
-            self.corrector_qkv = nn.Linear(d_model, 3 * d_model)
-            self.corrector_out = nn.Linear(d_model, d_model)
-            self.corrector_ffn = nn.Sequential(
-                nn.Linear(d_model, corrector_hidden),
-                nn.GELU(),
-                nn.Dropout(dropout),
-                nn.Linear(corrector_hidden, d_model),
-            )
-            self.corrector_norm1 = RMSNorm(d_model)
-            self.corrector_norm2 = RMSNorm(d_model)
+        if self.consensus_type == "mha":
+            self.view_cross_attn = nn.MultiheadAttention(
+                d_model, n_heads, dropout=attn_dropout, batch_first=True)
+            self.view_consensus_norm = RMSNorm(d_model)
+            if self.CONTENT_MEMORY_READ:
+                self.cross_view_attn = nn.MultiheadAttention(
+                    d_model, n_heads, dropout=attn_dropout, batch_first=True)
+                self.cross_view_norm = RMSNorm(d_model)
         else:
-            raise ValueError(f"Unknown corrector_type: {corrector_type}")
+            self.view_consensus_temp = nn.Parameter(torch.ones(1))
+            self.view_consensus_norm = RMSNorm(d_model)
+            if self.CONTENT_MEMORY_READ:
+                self.consensus_temp = nn.Parameter(torch.ones(1))
+                self.consensus_norm = RMSNorm(d_model)
 
-        self.corrector_gate = nn.Linear(d_model * 2, 1)
-
-        # Issue 6: output FFN REMOVED. The graph appends SwiGLU after this node.
-        # (output_ffn_dim is accepted for backward config compatibility but unused.)
-
-        # Final residual gate
-        self.out_gate = nn.Linear(d_model * 2, 1)
-
+        corrector_hidden = corrector_dim if corrector_dim is not None else max(1, d_model // 2)
+        self.corrector = nn.Sequential(
+            nn.Linear(2 * d_model, corrector_hidden),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(corrector_hidden, d_model),
+        )
+        self.corrector_gate = nn.Linear(2 * d_model, 1)
+        self.out_gate = nn.Linear(2 * d_model, 1)
         self.dropout = nn.Dropout(dropout)
         self.attn_dropout = nn.Dropout(attn_dropout if attn_dropout > 0 else dropout)
-
         self._reset_parameters()
 
     def _reset_parameters(self):
-        for m in self.modules():
-            if isinstance(m, nn.Linear):
-                nn.init.xavier_uniform_(m.weight)
-                if m.bias is not None:
-                    nn.init.zeros_(m.bias)
+        for module in self.modules():
+            if isinstance(module, nn.Linear):
+                nn.init.xavier_uniform_(module.weight)
+                if module.bias is not None:
+                    nn.init.zeros_(module.bias)
+        nn.init.xavier_uniform_(self.pool_query)
+        if hasattr(self, "read_queries"):
+            for query in self.read_queries:
+                nn.init.xavier_uniform_(query)
+        # Start with cautious writes/injections; the exact-local path remains dominant.
+        nn.init.constant_(self.update_gate.bias, -2.0)
+        if hasattr(self, "memory_fusion_gate"):
+            nn.init.constant_(self.memory_fusion_gate.bias, -2.0)
 
-    # ------------------------------------------------------------------
-    # Safe causal masked attention (shared by windowed, compressed, corrector)
-    # ------------------------------------------------------------------
-    def _project_qkv(self, x: torch.Tensor, qkv_proj: nn.Linear, n_heads: int, head_dim: int,
-                     positions: Optional[torch.Tensor] = None):
-        N, L, _ = x.shape
-        qkv = qkv_proj(x).view(N, L, 3, n_heads, head_dim)
+    def _valid_mask(self, x, attention_mask):
+        B, T, _ = x.shape
+        if attention_mask is None:
+            return torch.ones(B, T, dtype=torch.bool, device=x.device)
+        return attention_mask.to(device=x.device, dtype=torch.bool)
+
+    def _safe_attention(self, q, k, v, causal_allowed, key_valid, query_valid):
+        """Finite-safe attention supporting different query and key lengths."""
+        N, H, Lq, Dh = q.shape
+        Lk = k.shape[-2]
+        scores = torch.matmul(q, k.transpose(-2, -1)) * (Dh ** -0.5)
+        allowed = key_valid[:, None, None, :] & query_valid[:, None, :, None]
+        if causal_allowed is not None:
+            allowed = allowed & causal_allowed[None, None, :, :]
+        row_has_key = allowed.any(dim=-1, keepdim=True)
+        scores = scores.masked_fill(~allowed, float("-inf"))
+        safe_scores = torch.where(row_has_key, scores, torch.zeros_like(scores))
+        attn = torch.softmax(safe_scores.float(), dim=-1).to(scores.dtype)
+        if self.strict_nan_check:
+            valid_attn = attn.masked_select(row_has_key.expand_as(attn))
+            if valid_attn.numel() > 0 and not torch.isfinite(valid_attn).all().item():
+                raise FloatingPointError("non-finite attention on a row containing lawful keys")
+        else:
+            attn = torch.where(torch.isfinite(attn), attn, torch.zeros_like(attn))
+        attn = torch.where(row_has_key, attn, torch.zeros_like(attn))
+        attn = self.attn_dropout(attn)
+        return torch.matmul(attn.to(v.dtype), v)
+
+    def _check_finite_output(self, out, valid_mask, label):
+        if self.strict_nan_check:
+            valid_out = out.masked_select(valid_mask.unsqueeze(-1).expand_as(out))
+            if valid_out.numel() > 0 and not torch.isfinite(valid_out).all().item():
+                raise FloatingPointError(f"non-finite output on a valid position ({label})")
+            return out
+        return torch.where(torch.isfinite(out), out, torch.zeros_like(out))
+
+    def _pad_to_window(self, x, win):
+        B, T, D = x.shape
+        pad_len = (win - T % win) % win
+        if pad_len:
+            x = F.pad(x, (0, 0, 0, pad_len))
+        return x, pad_len
+
+    def _project_qkv(self, x, positions=None):
+        N, L, D = x.shape
+        qkv = self.qkv_proj(x).view(N, L, 3, self.n_heads, self.head_dim)
         q, k, v = qkv.unbind(2)
-        q = q.transpose(1, 2).contiguous()  # [N, H, L, Dh]
+        q = q.transpose(1, 2).contiguous()
         k = k.transpose(1, 2).contiguous()
         v = v.transpose(1, 2).contiguous()
         if positions is not None:
@@ -235,156 +276,22 @@ class ErrorCorrectingMultiScaleAttnNode(HeteroNode):
             k = apply_rotary(k, positions, self.rope_theta)
         return q, k, v
 
-    def _safe_attention(self, q, k, v, causal_allowed, key_valid, query_valid):
-        """
-        Causal masked attention with explicit all-masked-row handling.
-
-        q, k, v:            [N, H, L, Dh]
-        causal_allowed:     [L, L] bool (lower-triangular)
-        key_valid:           [N, L] bool
-        query_valid:         [N, L] bool
-
-        Returns: [N, H, L, Dh]
-
-        Issue 1 policy:
-          - Structurally empty rows (no lawful keys) -> zero output (always).
-          - NaN/Inf in rows that DO contain lawful keys:
-              strict_nan_check=True  -> raise FloatingPointError
-              strict_nan_check=False -> zero the non-finite weights (training-stable)
-        """
-        N, H, L, Dh = q.shape
-        scale = Dh ** -0.5
-        scores = torch.matmul(q, k.transpose(-2, -1)) * scale
-
-        allowed = (
-            causal_allowed.unsqueeze(0).unsqueeze(0)
-            & key_valid[:, None, None, :]
-            & query_valid[:, None, :, None]
-        )
-        allowed = allowed.expand(N, H, L, L)
-        row_has_key = allowed.any(dim=-1, keepdim=True)  # [N, H, L, 1]
-
-        scores = scores.masked_fill(~allowed, float("-inf"))
-        # Only structurally empty rows receive a finite placeholder before softmax.
-        safe_scores = torch.where(row_has_key, scores, torch.zeros_like(scores))
-
-        # Softmax in fp32 for AMP/BF16 stability.
-        attn = torch.softmax(safe_scores.float(), dim=-1).to(scores.dtype)
-
-        if self.strict_nan_check:
-            valid_attn = attn.masked_select(row_has_key.expand_as(attn))
-            if valid_attn.numel() > 0 and not torch.isfinite(valid_attn).all().item():
-                raise FloatingPointError(
-                    "non-finite attention on a row containing lawful keys")
-        else:
-            # Non-strict: zero any non-finite weights so training does not crash.
-            attn = torch.where(torch.isfinite(attn), attn, torch.zeros_like(attn))
-
-        # Zero structurally empty rows.
-        attn = torch.where(row_has_key, attn, torch.zeros_like(attn))
-        attn = self.attn_dropout(attn)
-
-        out = torch.matmul(attn.to(v.dtype), v)  # [N, H, L, Dh]  dtype-safe: attn is fp32 by design (softmax stability), v follows the model dtype
-        return out
-
-    def _check_finite_output(self, out, valid_mask, label: str):
-        """Issue 1: optional finite-output check on valid query positions."""
-        if self.strict_nan_check:
-            valid_out = out.masked_select(valid_mask.unsqueeze(-1).expand_as(out))
-            if valid_out.numel() > 0 and not torch.isfinite(valid_out).all().item():
-                raise FloatingPointError(f"non-finite output on a valid query position ({label})")
-        else:
-            return torch.where(torch.isfinite(out), out, torch.zeros_like(out))
-        return out
-
-    # ------------------------------------------------------------------
-    # Windowed attention (local + coarse)
-    # ------------------------------------------------------------------
-    def _pad_to_window(self, x: torch.Tensor, win: int):
-        B, T, D = x.shape
-        pad_len = (win - T % win) % win
-        if pad_len:
-            x = F.pad(x, (0, 0, 0, pad_len))
-        return x, pad_len
-
-    def _windowed_attn(self, x: torch.Tensor, win: int, attention_mask: Optional[torch.Tensor] = None):
-        if self.sliding_windows:
-            return self._sliding_windowed_attn(x, win, attention_mask=attention_mask)
+    def _sliding_windowed_attn(self, x, win, valid):
+        """Exact causal sliding attention; keys are [t-win+1, t]."""
         B, T, D = x.shape
         x_pad, pad_len = self._pad_to_window(x, win)
         T_pad = T + pad_len
         nwin = T_pad // win
-
-        if attention_mask is not None:
-            valid = attention_mask.to(dtype=torch.bool, device=x.device)
-        else:
-            valid = torch.ones((B, T), dtype=torch.bool, device=x.device)
-        if pad_len:
-            valid = F.pad(valid, (0, pad_len), value=False)
-        mask_win = valid.reshape(B, nwin, win).reshape(B * nwin, win)
-
-        # NaN-safe: use torch.where, never multiplication, for masked positions.
-        xw = x_pad.reshape(B, nwin, win, D).reshape(B * nwin, win, D)
-        xw = torch.where(mask_win.unsqueeze(-1), xw, torch.zeros_like(xw))
-
-        if self.use_rope:
-            starts = torch.arange(nwin, device=x.device) * win
-            pos = starts.view(1, nwin, 1) + torch.arange(win, device=x.device).view(1, 1, win)
-            pos = pos.expand(B, nwin, win).reshape(B * nwin, win)
-        else:
-            pos = None
-        q, k, v = self._project_qkv(xw, self.qkv_proj, self.n_heads, self.head_dim,
-                                    positions=pos)
-        causal = torch.tril(torch.ones(win, win, device=x.device, dtype=torch.bool))
-
-        out = self._safe_attention(q, k, v, causal, mask_win, mask_win)  # [B*nwin, H, win, Dh]
-        out = out.transpose(1, 2).reshape(B * nwin, win, D)
-        out = self.out_proj(out)
-
-        # Suppress projection bias at padded queries.
-        out = torch.where(mask_win.unsqueeze(-1), out, torch.zeros_like(out))
-        out = self._check_finite_output(out, mask_win, "windowed")
-
-        out = out.view(B, nwin, win, D).reshape(B, T_pad, D)
-        return out[:, :T, :]
-
-    def _sliding_windowed_attn(self, x: torch.Tensor, win: int,
-                               attention_mask: Optional[torch.Tensor] = None):
-        """C7: exact causal sliding-window attention.
-
-        Query t attends to keys max(0, t-win+1)..t (never a block-aligned
-        window), so every token sees its previous win-1 tokens and the output
-        at t does not depend on where t falls relative to a window boundary or
-        on the total length T.
-
-        Blocked form: pad T to a multiple of win; block i's queries attend to
-        the 2*win keys of blocks i-1 and i through a fixed band mask. The
-        existing _safe_attention is reused (same NaN/empty-row policy), with the
-        previous block's rows passed as invalid queries and sliced off, so the
-        score tensor is [2*win, 2*win] per block (4x the block-window cost,
-        still O(T*win)). RoPE uses absolute positions.
-        """
-        B, T, D = x.shape
-        x_pad, pad_len = self._pad_to_window(x, win)
-        T_pad = T + pad_len
-        nwin = T_pad // win
-
-        if attention_mask is not None:
-            valid = attention_mask.to(dtype=torch.bool, device=x.device)
-        else:
-            valid = torch.ones((B, T), dtype=torch.bool, device=x.device)
         if pad_len:
             valid = F.pad(valid, (0, pad_len), value=False)
         x_pad = torch.where(valid.unsqueeze(-1), x_pad, torch.zeros_like(x_pad))
-
         pos = (torch.arange(T_pad, device=x.device).unsqueeze(0).expand(B, T_pad)
                if self.use_rope else None)
-        q, k, v = self._project_qkv(x_pad, self.qkv_proj, self.n_heads, self.head_dim,
-                                    positions=pos)              # [B, H, T_pad, Dh]
+        q, k, v = self._project_qkv(x_pad, positions=pos)
         H, Dh = self.n_heads, self.head_dim
 
-        def blocks(t):  # [B, H, T_pad, Dh] -> [B*nwin, H, 2*win, Dh] (prev block ++ block)
-            t = t.view(B, H, nwin, win, Dh).permute(0, 2, 1, 3, 4)       # [B, nwin, H, win, Dh]
+        def blocks(t):
+            t = t.view(B, H, nwin, win, Dh).permute(0, 2, 1, 3, 4)
             prev = torch.cat([torch.zeros_like(t[:, :1]), t[:, :-1]], dim=1)
             return torch.cat([prev, t], dim=3).reshape(B * nwin, H, 2 * win, Dh)
 
@@ -393,213 +300,214 @@ class ErrorCorrectingMultiScaleAttnNode(HeteroNode):
         vprev = torch.cat([torch.zeros_like(vw[:, :1]), vw[:, :-1]], dim=1)
         key_valid = torch.cat([vprev, vw], dim=2).reshape(B * nwin, 2 * win)
         query_valid = torch.cat([torch.zeros_like(vw), vw], dim=2).reshape(B * nwin, 2 * win)
-
         r = torch.arange(2 * win, device=x.device)
-        band = (r.view(-1, 1) >= r.view(1, -1)) & (r.view(-1, 1) - r.view(1, -1) < win)
-
+        band = ((r.view(-1, 1) >= r.view(1, -1))
+                & (r.view(-1, 1) - r.view(1, -1) < win))
         out = self._safe_attention(qb, kb, vb, band, key_valid, query_valid)
-        out = out[:, :, win:, :]                                      # this block's queries
-        out = out.transpose(1, 2).reshape(B * nwin, win, D)
+        out = out[:, :, win:, :].transpose(1, 2).reshape(B * nwin, win, D)
         out = self.out_proj(out)
         mask_win = vw.reshape(B * nwin, win)
         out = torch.where(mask_win.unsqueeze(-1), out, torch.zeros_like(out))
-        out = self._check_finite_output(out, mask_win, "windowed")
+        out = self._check_finite_output(out, mask_win, "sliding")
         return out.view(B, nwin, win, D).reshape(B, T_pad, D)[:, :T, :]
 
-    def _fixed_stride_boundaries(self, T: int, device) -> torch.Tensor:
-        """C7: boundaries 0, S, 2S, ... (< T) with S = compressed_stride.
+    def _summarize_blocks(self, z_blocks, valid_blocks):
+        """Learned attention pooling, batched over every block."""
+        B, J, W, Dc = z_blocks.shape
+        N = B * J
+        z = z_blocks.reshape(N, W, Dc)
+        valid = valid_blocks.reshape(N, W)
+        block_has = valid.any(dim=-1)
+        kv = self.pool_kv(z).view(N, W, 2, self.compressed_heads, self.compressed_head_dim)
+        k, v = kv.unbind(2)
+        k = k.transpose(1, 2).contiguous()
+        v = v.transpose(1, 2).contiguous()
+        q = self.pool_query.view(1, self.memory_slots, self.compressed_heads,
+                                 self.compressed_head_dim).expand(N, -1, -1, -1)
+        q = q.transpose(1, 2).contiguous()
+        query_valid = block_has[:, None].expand(N, self.memory_slots)
+        out = self._safe_attention(q, k, v, None, valid, query_valid)
+        out = out.transpose(1, 2).reshape(N, self.memory_slots, Dc)
+        out = self.pool_out(out)
+        out = torch.where(query_valid.unsqueeze(-1), out, torch.zeros_like(out))
+        return out.view(B, J, self.memory_slots, Dc), block_has.view(B, J)
 
-        Independent of T, so a prefix sees exactly the first boundaries of a
-        longer input. Starting at 0 means every token has a boundary <= t, so
-        no token is ever mapped to a summary that contains future tokens. The
-        number of compressed positions is ceil(T / S) (= K at T = seq_len).
-        """
-        return torch.arange(0, T, self.compressed_stride, device=device, dtype=torch.long)
-
-    # ------------------------------------------------------------------
-    # Causal compressed branch (Issues 2 + 3)
-    # ------------------------------------------------------------------
-    def _causal_boundaries(self, T: int, K: int, device) -> torch.Tensor:
-        """Monotonic source boundaries in [0, T-1], inclusive of both ends."""
-        if K <= 1:
-            return torch.tensor([T - 1], device=device, dtype=torch.long)
-        boundaries = torch.linspace(0, T - 1, K, device=device).long()
-        return boundaries.clamp(0, T - 1)
-
-    def _causal_prefix_compress(self, z: torch.Tensor, valid: torch.Tensor, boundaries: torch.Tensor):
-        """
-        Mask-aware causal prefix compression.
-
-        Z_k = sum(valid[0:m_k] * z[0:m_k]) / max(1, sum(valid[0:m_k]))
-
-        z:        [B, T, Dc]
-        valid:    [B, T] bool
-        boundaries: [K] long (sorted, in [0, T-1])
-
-        Returns: (z_comp [B, K, Dc], comp_valid [B, K] bool)
-        """
+    def _memory_scan(self, z, valid):
+        """Return M[j-1] and its validity for every block j."""
         B, T, Dc = z.shape
-        K = boundaries.shape[0]
+        W = self.memory_block
+        z_pad, pad_len = self._pad_to_window(z, W)
+        T_pad = T + pad_len
+        J = T_pad // W
+        if pad_len:
+            valid = F.pad(valid, (0, pad_len), value=False)
+        z_pad = torch.where(valid.unsqueeze(-1), z_pad, torch.zeros_like(z_pad))
+        z_blocks = z_pad.view(B, J, W, Dc)
+        valid_blocks = valid.view(B, J, W)
+        summaries, block_has = self._summarize_blocks(z_blocks, valid_blocks)
 
-        # Issue 3: torch.where (not multiply) so NaN*0 cannot survive.
-        z_clean = torch.where(valid.unsqueeze(-1), z, torch.zeros_like(z))
-        valid_f = valid.unsqueeze(-1).float()
+        M = z.new_zeros(B, self.memory_slots, Dc)
+        M_valid = torch.zeros(B, self.memory_slots, dtype=torch.bool, device=z.device)
+        history, history_valid = [], []
+        H, Dh = self.compressed_heads, self.compressed_head_dim
+        for j in range(J):
+            # What block j is allowed to read: state before writing block j.
+            history.append(M)
+            history_valid.append(M_valid)
+            S = summaries[:, j]
+            has = block_has[:, j]
+            next_valid = M_valid | has[:, None]
+            q = self.update_q(M).view(B, self.memory_slots, H, Dh).transpose(1, 2).contiguous()
+            kv = self.update_kv(S).view(B, self.memory_slots, 2, H, Dh)
+            k, v = kv.unbind(2)
+            k = k.transpose(1, 2).contiguous()
+            v = v.transpose(1, 2).contiguous()
+            key_valid = has[:, None].expand(B, self.memory_slots)
+            delta = self._safe_attention(q, k, v, None, key_valid, next_valid)
+            delta = delta.transpose(1, 2).reshape(B, self.memory_slots, Dc)
+            delta = self.update_out(delta)
+            gate = torch.sigmoid(self.update_gate(torch.cat([M, S], dim=-1)))
+            candidate = self.memory_norm(M + gate * delta)
+            M = torch.where(has[:, None, None], candidate, M)
+            M = self._check_finite_output(M, next_valid, "memory update")
+            M = torch.where(next_valid.unsqueeze(-1), M, torch.zeros_like(M))
+            M_valid = next_valid
+        return torch.stack(history, dim=1), torch.stack(history_valid, dim=1)
 
-        # FP32 accumulation and division for stability.
-        cum_z = torch.cumsum(z_clean.float(), dim=1)       # [B, T, Dc]
-        cum_count = torch.cumsum(valid_f, dim=1)            # [B, T, 1]
-
-        idx = boundaries.view(1, K, 1).expand(B, K, Dc)
-        z_comp_fp32 = cum_z.gather(1, idx)                 # [B, K, Dc]
-
-        count_idx = boundaries.view(1, K, 1).expand(B, K, 1)
-        counts = cum_count.gather(1, count_idx).clamp(min=1.0)  # [B, K, 1]
-        z_comp = (z_comp_fp32 / counts).to(z.dtype)
-
-        comp_valid = (cum_count.gather(1, count_idx).squeeze(-1) > 0)  # [B, K]
-        return z_comp, comp_valid
-
-    def _causal_expand(self, z_comp: torch.Tensor, boundaries: torch.Tensor, T: int):
-        """
-        Causal expansion: token i uses the most recent compressed position k
-        with boundaries[k] <= i. Never maps a token to a future-containing summary.
-        """
-        B, K, Dc = z_comp.shape
-        positions = torch.arange(T, device=z_comp.device, dtype=boundaries.dtype)
-        idx = torch.searchsorted(boundaries, positions, right=True) - 1
-        idx = idx.clamp(0, K - 1)  # [T]
-        return z_comp[:, idx, :]   # [B, T, Dc]
-
-    def _compressed_attn(self, x: torch.Tensor, attention_mask: Optional[torch.Tensor] = None):
-        B, T, D = x.shape
-        K = self.compressed_windows
-        V = self.compressed_views
-
-        if attention_mask is not None:
-            valid = attention_mask.to(dtype=torch.bool, device=x.device)
-        else:
-            valid = torch.ones((B, T), dtype=torch.bool, device=x.device)
-
-        if self.compressed_stride is not None:
-            boundaries = self._fixed_stride_boundaries(T, x.device)
-            K = int(boundaries.shape[0])
-        else:
-            boundaries = self._causal_boundaries(T, K, x.device)
-        causal_K = torch.tril(torch.ones(K, K, device=x.device, dtype=torch.bool))
-
+    def _read_memory(self, z, valid, M_history, M_valid):
+        """Batch all per-block memory reads after the recurrent scan."""
+        B, T, Dc = z.shape
+        W = self.memory_block
+        z_pad, pad_len = self._pad_to_window(z, W)
+        T_pad = T + pad_len
+        J = T_pad // W
+        if pad_len:
+            valid = F.pad(valid, (0, pad_len), value=False)
+        N = B * J
+        memory = M_history.reshape(N, self.memory_slots, Dc)
+        memory_valid = M_valid.reshape(N, self.memory_slots)
+        query_valid = valid.reshape(N, W)
+        z_blocks = z_pad.reshape(N, W, Dc)
+        H, Dh = self.compressed_heads, self.compressed_head_dim
         view_outputs = []
-        for v in range(V):
-            # Independent down-projection -> non-identical inputs per view.
-            z = self.view_down[v](x)                              # [B, T, Dc]
-            z_comp, comp_valid = self._causal_prefix_compress(z, valid, boundaries)  # [B, K, Dc]
-
-            # Causal attention over K compressed positions.
-            pos = boundaries.unsqueeze(0).expand(B, K) if self.use_rope else None
-            q, k, vv = self._project_qkv(z_comp, self.view_qkv[v],
-                                        self.compressed_heads, self.compressed_head_dim,
-                                        positions=pos)
-            out_c = self._safe_attention(q, k, vv, causal_K, comp_valid, comp_valid)
-            out_c = out_c.transpose(1, 2).reshape(B, K, self.compressed_dim)
-            out_c = self.view_out[v](out_c)                       # [B, K, Dc]
-
-            # Zero invalid compressed positions (no bias-generated pseudo-tokens).
-            out_c = torch.where(comp_valid.unsqueeze(-1), out_c, torch.zeros_like(out_c))
-            out_c = self._check_finite_output(out_c, comp_valid, "compressed")
-
-            # Causal expansion back to full resolution.
-            h = self._causal_expand(out_c, boundaries, T)        # [B, T, Dc]
-            h = torch.where(valid.unsqueeze(-1), h, torch.zeros_like(h))
-
-            view_out = self.view_up[v](h)                         # [B, T, D]
-            view_out = torch.where(valid.unsqueeze(-1), view_out, torch.zeros_like(view_out))
-            view_outputs.append(view_out)
-
-        # Internal consensus across V views (tokenwise, across view axis -> causal).
-        stacked_views = torch.stack(view_outputs, dim=2)         # [B, T, V, D]
-        comp = self._tokenwise_consensus(
-            stacked_views, self.view_consensus_temp, self.view_consensus_norm)
-        return comp
-
-    # ------------------------------------------------------------------
-    # Consensus
-    # ------------------------------------------------------------------
-    def _tokenwise_consensus(self, stacked: torch.Tensor, temp: nn.Parameter, norm: RMSNorm):
-        """
-        Tokenwise cosine consensus across the view axis.
-        stacked: [B, T, V, D] -> [B, T, D]
-        Causal by construction: only same-position views are compared.
-        """
-        stacked_norm = F.normalize(stacked, dim=-1, p=2)
-        sim = torch.matmul(stacked_norm, stacked_norm.transpose(-2, -1))  # [B, T, V, V]
-        confidence = sim.mean(dim=-1)                                      # [B, T, V]
-        vote_weights = F.softmax(confidence * temp, dim=-1).unsqueeze(-1)  # [B, T, V, 1]
-        consensus = (stacked * vote_weights).sum(dim=2)                    # [B, T, D]
-        return norm(consensus)
-
-    # ------------------------------------------------------------------
-    # Forward
-    # ------------------------------------------------------------------
-    def forward(self, x, state=None, cache=None, attention_mask=None, **kwargs):
-        x = self.norm(x)
-        B, T, D = x.shape
-
-        # ===== Layer 1: Ensemble (three causal pathways) =====
-        local = self._windowed_attn(x, self.local_window, attention_mask=attention_mask)
-        coarse = self._windowed_attn(x, self.coarse_window, attention_mask=attention_mask)
-        comp = self._compressed_attn(x, attention_mask=attention_mask)
-
-        # ===== Layer 2: External consensus across (local, coarse, compressed) =====
-        stacked = torch.stack([local, coarse, comp], dim=2)  # [B, T, 3, D]
-
-        if self.consensus_type == "mha":
-            B2, T2, V2, D2 = stacked.shape
-            flat = stacked.reshape(B2 * T2, V2, D2)
-            cv_out, attn_weights = self.cross_view_attn(flat, flat, flat)
-            cv_out = self.cross_view_norm(flat + cv_out)
-            self_confidence = attn_weights.diagonal(dim1=1, dim2=2)  # [B*T, 3]
-            vote_weights = F.softmax(self_confidence, dim=-1).unsqueeze(-1)
-            consensus = (cv_out * vote_weights).sum(dim=1).reshape(B, T, D)
-        else:  # cosine (default)
-            consensus = self._tokenwise_consensus(
-                stacked, self.consensus_temp, self.consensus_norm)
-
-        # ===== Layer 3: Gated causal correction =====
-        corrector_input = torch.cat([consensus, x], dim=-1)
-
-        if self.corrector_type == "ffn":
-            delta = self.corrector(corrector_input)
-        else:  # attn (now causal + mask-aware)
-            cpos = (torch.arange(T, device=x.device).unsqueeze(0).expand(B, T)
-                    if self.use_rope else None)
-            q, k, v = self._project_qkv(consensus, self.corrector_qkv,
-                                       self.n_heads, self.head_dim, positions=cpos)
-            causal = torch.tril(torch.ones(T, T, device=x.device, dtype=torch.bool))
-            if attention_mask is not None:
-                cvalid = attention_mask.to(dtype=torch.bool, device=x.device)
+        for view in range(self.compressed_views):
+            if self.CONTENT_MEMORY_READ:
+                query_input = z_blocks
             else:
-                cvalid = torch.ones((B, T), dtype=torch.bool, device=x.device)
-            c_out = self._safe_attention(q, k, v, causal, cvalid, cvalid)
-            c_out = c_out.transpose(1, 2).reshape(B, T, D)
-            c_out = self.corrector_out(c_out)
-            c_att = self.corrector_norm1(consensus + c_out)
-            delta = self.corrector_ffn(c_att)
-            delta = self.corrector_norm2(c_att + delta)
+                query_input = self.read_queries[view].unsqueeze(0).expand(N, W, Dc)
+            q = self.read_q[view](query_input).view(N, W, H, Dh).transpose(1, 2).contiguous()
+            kv = self.read_kv[view](memory).view(N, self.memory_slots, 2, H, Dh)
+            k, v = kv.unbind(2)
+            k = k.transpose(1, 2).contiguous()
+            v = v.transpose(1, 2).contiguous()
+            out = self._safe_attention(q, k, v, None, memory_valid, query_valid)
+            out = out.transpose(1, 2).reshape(N, W, Dc)
+            out = self.read_out[view](out)
+            out = self.view_up[view](out)
+            out = torch.where(query_valid.unsqueeze(-1), out, torch.zeros_like(out))
+            out = self._check_finite_output(out, query_valid, "memory read")
+            view_outputs.append(out.view(B, T_pad, -1)[:, :T, :])
+        return torch.stack(view_outputs, dim=2)  # [B, T, V, D]
 
+    @staticmethod
+    def _cosine_consensus(stacked, temp, norm):
+        normalized = F.normalize(stacked, dim=-1, p=2)
+        similarity = torch.matmul(normalized, normalized.transpose(-2, -1))
+        confidence = similarity.mean(dim=-1)
+        weights = F.softmax(confidence * temp, dim=-1).unsqueeze(-1)
+        return norm((stacked * weights).sum(dim=2))
+
+    def _view_consensus(self, stacked):
+        if self.consensus_type == "cosine":
+            return self._cosine_consensus(
+                stacked, self.view_consensus_temp, self.view_consensus_norm)
+        B, T, V, D = stacked.shape
+        flat = stacked.reshape(B * T, V, D)
+        out, _ = self.view_cross_attn(flat, flat, flat, need_weights=False)
+        return self.view_consensus_norm(flat + out).mean(dim=1).reshape(B, T, D)
+
+    def _external_consensus(self, local, coarse, compressed):
+        stacked = torch.stack([local, coarse, compressed], dim=2)
+        if self.consensus_type == "cosine":
+            return self._cosine_consensus(stacked, self.consensus_temp, self.consensus_norm)
+        B, T, V, D = stacked.shape
+        flat = stacked.reshape(B * T, V, D)
+        cv_out, weights = self.cross_view_attn(flat, flat, flat)
+        cv_out = self.cross_view_norm(flat + cv_out)
+        confidence = weights.diagonal(dim1=1, dim2=2)
+        vote = F.softmax(confidence, dim=-1).unsqueeze(-1)
+        return (cv_out * vote).sum(dim=1).reshape(B, T, D)
+
+    def _correct_and_merge(self, consensus, x, valid):
+        corrector_input = torch.cat([consensus, x], dim=-1)
+        delta = self.corrector(corrector_input)
         fix_gate = torch.sigmoid(self.corrector_gate(corrector_input))
         corrected = consensus + fix_gate * delta
-
-        # ===== Gated residual merge with original input =====
         out_gate = torch.sigmoid(self.out_gate(torch.cat([corrected, x], dim=-1)))
         out = x + out_gate * self.dropout(corrected)
+        return torch.where(valid.unsqueeze(-1), out, torch.zeros_like(out))
 
-        # Issue 6: NO output FFN here. The graph appends SwiGLU.
 
-        # Zero padded positions so the node never injects bias into pad slots.
-        if attention_mask is not None:
-            valid = attention_mask.to(dtype=torch.bool, device=x.device).unsqueeze(-1)
-            out = torch.where(valid, out, torch.zeros_like(out))
+class ErrorCorrectingMultiScaleAttnNode(_ECMSAMemoryBase):
+    """Strategy 2: inject lagged memory, then one block-causal MHA.
 
+    Memory reads use learned block-position queries rather than token-content
+    queries. The resulting global representation is gated into each token,
+    RMS-normalized, and processed by one block-causal attention operation.
+    coarse_window is retained for config compatibility but has no separate path.
+
+    Complexity for fixed windows, memory slots, views, and model widths: O(T).
+    For GPU execution, the memory scan and the batched block-MHA are separate
+    phases; the MHA itself is not inside the recurrent Python loop.
+    """
+
+    CONTENT_MEMORY_READ = False
+
+    def _conditioned_block_attn(self, u, valid):
+        B, T, D = u.shape
+        W = self.memory_block
+        u_pad, pad_len = self._pad_to_window(u, W)
+        T_pad = T + pad_len
+        J = T_pad // W
+        if pad_len:
+            valid = F.pad(valid, (0, pad_len), value=False)
+        u_blocks = u_pad.reshape(B * J, W, D)
+        valid_blocks = valid.reshape(B * J, W)
+        if self.use_rope:
+            starts = torch.arange(J, device=u.device) * W
+            positions = starts.view(1, J, 1) + torch.arange(W, device=u.device).view(1, 1, W)
+            positions = positions.expand(B, J, W).reshape(B * J, W)
+        else:
+            positions = None
+        q, k, v = self._project_qkv(u_blocks, positions=positions)
+        causal = torch.tril(torch.ones(W, W, dtype=torch.bool, device=u.device))
+        out = self._safe_attention(q, k, v, causal, valid_blocks, valid_blocks)
+        out = out.transpose(1, 2).reshape(B * J, W, D)
+        out = self.out_proj(out)
+        out = torch.where(valid_blocks.unsqueeze(-1), out, torch.zeros_like(out))
+        out = self._check_finite_output(out, valid_blocks, "conditioned block")
+        return out.view(B, J, W, D).reshape(B, T_pad, D)[:, :T, :]
+
+    def forward(self, x, state=None, cache=None, attention_mask=None, **kwargs) -> Tuple[torch.Tensor, Any]:
+        valid = self._valid_mask(x, attention_mask)
+        x = self.norm(x)
+
+        z = self.memory_in(x)
+        z = torch.where(valid.unsqueeze(-1), z, torch.zeros_like(z))
+        M_history, M_valid = self._memory_scan(z, valid)
+        view_outputs = self._read_memory(z, valid, M_history, M_valid)
+        compressed = self._view_consensus(view_outputs)
+
+        gate = torch.sigmoid(self.memory_fusion_gate(torch.cat([x, compressed], dim=-1)))
+        u = self.memory_fusion_norm(x + gate * compressed)
+        u = torch.where(valid.unsqueeze(-1), u, torch.zeros_like(u))
+        attended = self._conditioned_block_attn(u, valid)
+        consensus = self.block_output_norm(u + attended)
+        consensus = torch.where(valid.unsqueeze(-1), consensus, torch.zeros_like(consensus))
+
+        out = self._correct_and_merge(consensus, x, valid)
         return out, None
+
 
 
 class LinearAttnNode(HeteroNode):
