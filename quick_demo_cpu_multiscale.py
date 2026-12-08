@@ -50,7 +50,7 @@ def main():
         local_window=32,
         coarse_window=48,
         compressed_windows=16,
-        compressed_views=8,
+        compressed_views=12,
         corrector_dim=128,      # d_model // 2
         consensus_type="cosine",
         corrector_type="ffn",
