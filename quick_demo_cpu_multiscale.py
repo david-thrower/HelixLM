@@ -52,6 +52,10 @@ def main():
         compressed_windows=16,
         compressed_views=12,
         corrector_dim=128,      # d_model // 2
+        # ABLATION: separate FFN block for each of q, k, v after the compressed
+        # down-projection. Width follows ffn_expansion (matched-ratio default,
+        # here 2.0 * Dc = 256); set compressed_ffn_dim explicitly to override.
+        compressed_qkv_ffn=True,
         consensus_type="cosine",
         corrector_type="ffn",
         dropout=0.1,

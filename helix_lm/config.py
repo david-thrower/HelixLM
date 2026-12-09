@@ -7,6 +7,8 @@ parameter production models via a single dataclass.
 REMEDIATION (2026-08-22):
   - Added compressed_views (V), compressed_dim (Dc), compressed_heads,
     strict_nan_check for the ErrorCorrectingMultiScaleAttnNode.
+  - Added compressed_qkv_ffn / compressed_ffn_dim for the optional
+    per-component q/k/v FFN ablation on the compressed pathway.
     compatibility but ignored (the node no longer has an output FFN;
     the graph owns FFN via SwiGLU).
 """
@@ -80,6 +82,8 @@ class HelixConfig(PretrainedConfig):
         strict_nan_check: bool = False,         # Issue 1: raise on corrupt NaN (opt-in)
         ecmsa_sliding: bool = False,            # C7: true causal sliding local/coarse windows (opt-in)
         ecmsa_fixed_stride: bool = False,       # C7: compressed boundaries every seq_len//K tokens (opt-in)
+        compressed_qkv_ffn: bool = False,        # ABLATION: per-component q/k/v FFNs after the compressed down-proj
+        compressed_ffn_dim: Optional[int] = None,  # hidden width of each; None -> follow ffn_expansion
 
         # --- SSM (Mamba-2 SSD) ---
         use_ssm: bool = False,
@@ -217,6 +221,8 @@ class HelixConfig(PretrainedConfig):
         # either flag on a trained checkpoint changes its outputs -> retrain.
         self.ecmsa_sliding = bool(ecmsa_sliding)
         self.ecmsa_fixed_stride = bool(ecmsa_fixed_stride)
+        self.compressed_qkv_ffn = bool(compressed_qkv_ffn)
+        self.compressed_ffn_dim = compressed_ffn_dim
 
         # --- CCA ---
         self.use_cca = use_cca
@@ -325,6 +331,8 @@ class HelixConfig(PretrainedConfig):
             assert self.compressed_views >= 1, "compressed_views (V) must be >= 1"
             if self.compressed_dim is not None:
                 assert self.compressed_dim >= 1, "compressed_dim (Dc) must be >= 1"
+            if self.compressed_ffn_dim is not None:
+                assert self.compressed_ffn_dim >= 1, "compressed_ffn_dim must be >= 1"
 
         # Ensure nodes_per_column matches n_columns
         npc = self.nodes_per_column

@@ -7,6 +7,9 @@ REMEDIATION (2026-08-22):
   - Issue 6: stopped passing output_ffn_dim to ErrorCorrectingMultiScaleAttnNode.
   - Passes new compressed-branch params (compressed_views, compressed_dim,
     compressed_heads, strict_nan_check) to the multi-scale node.
+  - Passes compressed_qkv_ffn / compressed_ffn_dim to the multi-scale
+    node; a None compressed_ffn_dim resolves to round(ffn_expansion * Dc)
+    so the ablation matches the trailing SwiGLU width ratio by default.
 """
 import math
 import random
@@ -137,6 +140,24 @@ class HelixGraph(nn.Module):
         np.random.set_state(_numpy_rng)
         # ────────────────────────────────────────────────────────────
 
+    @staticmethod
+    def _compressed_ffn_dim(cfg) -> Optional[int]:
+        """Resolve compressed_ffn_dim for the q/k/v FFN ablation.
+
+        An explicit cfg.compressed_ffn_dim wins. When None and the ablation
+        is enabled, fall back to round(ffn_expansion * Dc) so the inserted
+        blocks match the trailing SwiGLU width ratio, keeping capacity out
+        of the ablation comparison. When the ablation is off, pass None
+        (no FFN blocks are built; node-level default is irrelevant).
+        """
+        explicit = getattr(cfg, "compressed_ffn_dim", None)
+        if explicit is not None:
+            return explicit
+        if not getattr(cfg, "compressed_qkv_ffn", False):
+            return None
+        dc = getattr(cfg, "compressed_dim", None) or max(1, cfg.d_model // 2)
+        return max(1, int(round(getattr(cfg, "ffn_expansion", 2.0) * dc)))
+
     def _build_node_spec(self) -> List[List[Tuple[str, dict]]]:
         cfg = self.cfg
         spec = []
@@ -175,6 +196,8 @@ class HelixGraph(nn.Module):
                     ),
                     "use_rope": getattr(cfg, "use_rope", False),
                     "rope_theta": getattr(cfg, "rope_theta", 10000.0),
+                    "compressed_qkv_ffn": getattr(cfg, "compressed_qkv_ffn", False),
+                    "compressed_ffn_dim": self._compressed_ffn_dim(cfg),
                     # Issue 6: output_ffn_dim intentionally NOT passed.
                 }))
             elif use_full_attn:

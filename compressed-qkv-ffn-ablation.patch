@@ -1,0 +1,72 @@
+diff --git a/helix_lm/nodes.py b/helix_lm/nodes.py
+index 5189b9e..24f85ce 100644
+--- a/helix_lm/nodes.py
++++ b/helix_lm/nodes.py
+@@ -11,6 +11,13 @@ REMEDIATION (2026-08-22):
+     - Issue 3: mask-aware pooling (torch.where, valid-token sums/counts)
+     - Issue 6: removed output_ffn (graph owns FFN via SwiGLU)
+   Also: corrector_type="attn" now uses causal + padding masks.
++
++ABLATION (compressed_qkv_ffn):
++  Optional per-component FFN blocks on the compressed pathway: one FFN
++  each for the read attention's q, k, and v tensors, inserted after the
++  memory_in down-projection (applied downstream, on the per-view read
++  projections' outputs) and before the memory-read attention. Off by
++  default; when off the module is bit-identical to the baseline.
+ """
+ import math
+ import torch
+@@ -100,6 +107,8 @@ class _ECMSAMemoryBase(HeteroNode):
+         use_rope: bool = False,
+         rope_theta: float = 10000.0,
+         output_ffn_dim: Optional[int] = None,
++        compressed_qkv_ffn: bool = False,
++        compressed_ffn_dim: Optional[int] = None,
+     ):
+         super().__init__(d_model)
+         if d_model % n_heads != 0:
+@@ -161,6 +170,24 @@ class _ECMSAMemoryBase(HeteroNode):
+         self.read_kv = nn.ModuleList([nn.Linear(Dc, 2 * Dc) for _ in range(self.compressed_views)])
+         self.read_out = nn.ModuleList([nn.Linear(Dc, Dc) for _ in range(self.compressed_views)])
+         self.view_up = nn.ModuleList([nn.Linear(Dc, d_model) for _ in range(self.compressed_views)])
++
++        # ABLATION: separate FFN block for each of q, k, v in the compressed
++        # pathway, inserted after the memory_in down-projection (they act on
++        # the per-view read projections' outputs inside _read_memory, before
++        # the memory-read attention). Shared across views. Off by default;
++        # when off, no parameters are created and the baseline is unchanged.
++        self.compressed_qkv_ffn = bool(compressed_qkv_ffn)
++        if self.compressed_qkv_ffn:
++            ffn_hidden = (compressed_ffn_dim if compressed_ffn_dim is not None
++                          else 2 * Dc)
++            if ffn_hidden <= 0:
++                raise ValueError("compressed_ffn_dim must be positive")
++            self.q_path_ffn = nn.Sequential(
++                nn.Linear(Dc, ffn_hidden), nn.GELU(), nn.Linear(ffn_hidden, Dc))
++            self.k_path_ffn = nn.Sequential(
++                nn.Linear(Dc, ffn_hidden), nn.GELU(), nn.Linear(ffn_hidden, Dc))
++            self.v_path_ffn = nn.Sequential(
++                nn.Linear(Dc, ffn_hidden), nn.GELU(), nn.Linear(ffn_hidden, Dc))
+         if not self.CONTENT_MEMORY_READ:
+             # Strategy 2: position-dependent, not token-content-dependent, reads.
+             self.read_queries = nn.ParameterList([
+@@ -391,8 +418,17 @@ class _ECMSAMemoryBase(HeteroNode):
+                 query_input = z_blocks
+             else:
+                 query_input = self.read_queries[view].unsqueeze(0).expand(N, W, Dc)
+-            q = self.read_q[view](query_input).view(N, W, H, Dh).transpose(1, 2).contiguous()
+-            kv = self.read_kv[view](memory).view(N, self.memory_slots, 2, H, Dh)
++            q = self.read_q[view](query_input)
++            kv = self.read_kv[view](memory)
++            if self.compressed_qkv_ffn:
++                # Split read_kv's 2*Dc output so k and v each get their own
++                # FFN, then re-concatenate for the head reshape below.
++                q = self.q_path_ffn(q)
++                k_ffn_in, v_ffn_in = kv.chunk(2, dim=-1)
++                kv = torch.cat([self.k_path_ffn(k_ffn_in),
++                                self.v_path_ffn(v_ffn_in)], dim=-1)
++            q = q.view(N, W, H, Dh).transpose(1, 2).contiguous()
++            kv = kv.view(N, self.memory_slots, 2, H, Dh)
+             k, v = kv.unbind(2)
+             k = k.transpose(1, 2).contiguous()
+             v = v.transpose(1, 2).contiguous()
