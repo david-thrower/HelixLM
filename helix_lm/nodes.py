@@ -14,10 +14,11 @@ REMEDIATION (2026-08-22):
 
 ABLATION (compressed_qkv_ffn):
   Optional per-component FFN blocks on the compressed pathway: one FFN
-  each for the read attention's q, k, and v tensors, inserted after the
-  memory_in down-projection (applied downstream, on the per-view read
-  projections' outputs) and before the memory-read attention. Off by
-  default; when off the module is bit-identical to the baseline.
+  each for the read attention's q, k, and v tensors, applied after the
+  per-view read projections and before memory-read attention. Supports
+  replacement and identity-initialized residual variants, with optional
+  prenorm confined to the residual FFN branch. Off by default; when off
+  the module is bit-identical to the baseline.
 """
 import math
 import torch
@@ -113,6 +114,8 @@ class _ECMSAMemoryBase(HeteroNode):
         output_ffn_dim: Optional[int] = None,
         compressed_qkv_ffn: bool = False,
         compressed_ffn_dim: Optional[int] = None,
+        compressed_qkv_ffn_residual: bool = False,
+        compressed_qkv_ffn_prenorm: bool = False,
     ):
         super().__init__(d_model)
         if d_model % n_heads != 0:
@@ -176,11 +179,27 @@ class _ECMSAMemoryBase(HeteroNode):
         self.view_up = nn.ModuleList([nn.Linear(Dc, d_model) for _ in range(self.compressed_views)])
 
         # ABLATION: separate FFN block for each of q, k, v in the compressed
-        # pathway, inserted after the memory_in down-projection (they act on
-        # the per-view read projections' outputs inside _read_memory, before
-        # the memory-read attention). Shared across views. Off by default;
-        # when off, no parameters are created and the baseline is unchanged.
+        # pathway, inserted after the per-view read projections and before
+        # memory-read attention. Shared across views. Modes are:
+        #   off:               q/k/v projections unchanged
+        #   replace:           q/k/v = FFN(projection)
+        #   residual:          q/k/v = projection + FFN(projection)
+        #   residual_prenorm:  q/k/v = projection + FFN(RMSNorm(projection))
+        # Residual variants zero-initialize each output projection, so their
+        # initial forward pass is exactly the non-FFN read path. Off creates
+        # no additional parameters and preserves the baseline.
         self.compressed_qkv_ffn = bool(compressed_qkv_ffn)
+        self.compressed_qkv_ffn_residual = bool(compressed_qkv_ffn_residual)
+        self.compressed_qkv_ffn_prenorm = bool(compressed_qkv_ffn_prenorm)
+        if self.compressed_qkv_ffn_residual and not self.compressed_qkv_ffn:
+            raise ValueError(
+                "compressed_qkv_ffn_residual requires compressed_qkv_ffn=True")
+        if self.compressed_qkv_ffn_prenorm and not (
+            self.compressed_qkv_ffn and self.compressed_qkv_ffn_residual
+        ):
+            raise ValueError(
+                "compressed_qkv_ffn_prenorm is currently defined only "
+                "for the residual Q/K/V FFN variant")
         if self.compressed_qkv_ffn:
             ffn_hidden = (compressed_ffn_dim if compressed_ffn_dim is not None
                           else 2 * Dc)
@@ -192,6 +211,10 @@ class _ECMSAMemoryBase(HeteroNode):
                 nn.Linear(Dc, ffn_hidden), nn.GELU(), nn.Linear(ffn_hidden, Dc))
             self.v_path_ffn = nn.Sequential(
                 nn.Linear(Dc, ffn_hidden), nn.GELU(), nn.Linear(ffn_hidden, Dc))
+            if self.compressed_qkv_ffn_prenorm:
+                self.q_path_norm = RMSNorm(Dc)
+                self.k_path_norm = RMSNorm(Dc)
+                self.v_path_norm = RMSNorm(Dc)
         if not self.CONTENT_MEMORY_READ:
             # Strategy 2: position-dependent, not token-content-dependent, reads.
             self.read_queries = nn.ParameterList([
@@ -232,6 +255,36 @@ class _ECMSAMemoryBase(HeteroNode):
         self.dropout = nn.Dropout(dropout)
         self.attn_dropout = nn.Dropout(attn_dropout if attn_dropout > 0 else dropout)
         self._reset_parameters()
+        # Identity initialization for the residual ablation must happen after
+        # the common Xavier reset, otherwise that reset overwrites the zeros.
+        if self.compressed_qkv_ffn and self.compressed_qkv_ffn_residual:
+            for block in (self.q_path_ffn, self.k_path_ffn, self.v_path_ffn):
+                nn.init.zeros_(block[-1].weight)
+                if block[-1].bias is not None:
+                    nn.init.zeros_(block[-1].bias)
+
+    @property
+    def compressed_qkv_ffn_mode(self) -> str:
+        if not self.compressed_qkv_ffn:
+            return "off"
+        if self.compressed_qkv_ffn_residual:
+            return "residual_prenorm" if self.compressed_qkv_ffn_prenorm else "residual"
+        return "replace"
+
+    def _apply_compressed_path_ffn(
+        self,
+        x: torch.Tensor,
+        ffn: nn.Sequential,
+        norm: Optional[RMSNorm] = None,
+    ) -> torch.Tensor:
+        # Keep the residual stream unnormalized: only the FFN branch sees
+        # the optional RMSNorm.
+        residual = x
+        h = norm(x) if norm is not None else x
+        y = ffn(h)
+        if self.compressed_qkv_ffn_residual:
+            return residual + y
+        return y
 
     def _reset_parameters(self):
         for module in self.modules():
@@ -427,10 +480,14 @@ class _ECMSAMemoryBase(HeteroNode):
             if self.compressed_qkv_ffn:
                 # Split read_kv's 2*Dc output so k and v each get their own
                 # FFN, then re-concatenate for the head reshape below.
-                q = self.q_path_ffn(q)
+                q = self._apply_compressed_path_ffn(
+                    q, self.q_path_ffn, getattr(self, "q_path_norm", None))
                 k_ffn_in, v_ffn_in = kv.chunk(2, dim=-1)
-                kv = torch.cat([self.k_path_ffn(k_ffn_in),
-                                self.v_path_ffn(v_ffn_in)], dim=-1)
+                k_ffn_out = self._apply_compressed_path_ffn(
+                    k_ffn_in, self.k_path_ffn, getattr(self, "k_path_norm", None))
+                v_ffn_out = self._apply_compressed_path_ffn(
+                    v_ffn_in, self.v_path_ffn, getattr(self, "v_path_norm", None))
+                kv = torch.cat([k_ffn_out, v_ffn_out], dim=-1)
             q = q.view(N, W, H, Dh).transpose(1, 2).contiguous()
             kv = kv.view(N, self.memory_slots, 2, H, Dh)
             k, v = kv.unbind(2)

@@ -198,6 +198,10 @@ class HelixGraph(nn.Module):
                     "rope_theta": getattr(cfg, "rope_theta", 10000.0),
                     "compressed_qkv_ffn": getattr(cfg, "compressed_qkv_ffn", False),
                     "compressed_ffn_dim": self._compressed_ffn_dim(cfg),
+                    "compressed_qkv_ffn_residual": getattr(
+                        cfg, "compressed_qkv_ffn_residual", False),
+                    "compressed_qkv_ffn_prenorm": getattr(
+                        cfg, "compressed_qkv_ffn_prenorm", False),
                     # Issue 6: output_ffn_dim intentionally NOT passed.
                 }))
             elif use_full_attn:

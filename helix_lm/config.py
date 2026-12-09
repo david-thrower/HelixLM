@@ -84,6 +84,8 @@ class HelixConfig(PretrainedConfig):
         ecmsa_fixed_stride: bool = False,       # C7: compressed boundaries every seq_len//K tokens (opt-in)
         compressed_qkv_ffn: bool = False,        # ABLATION: per-component q/k/v FFNs after the compressed down-proj
         compressed_ffn_dim: Optional[int] = None,  # hidden width of each; None -> follow ffn_expansion
+        compressed_qkv_ffn_residual: bool = False,  # projection + FFN(projection), identity-initialized
+        compressed_qkv_ffn_prenorm: bool = False,   # RMSNorm inside residual FFN branch only
 
         # --- SSM (Mamba-2 SSD) ---
         use_ssm: bool = False,
@@ -223,6 +225,17 @@ class HelixConfig(PretrainedConfig):
         self.ecmsa_fixed_stride = bool(ecmsa_fixed_stride)
         self.compressed_qkv_ffn = bool(compressed_qkv_ffn)
         self.compressed_ffn_dim = compressed_ffn_dim
+        self.compressed_qkv_ffn_residual = bool(compressed_qkv_ffn_residual)
+        self.compressed_qkv_ffn_prenorm = bool(compressed_qkv_ffn_prenorm)
+        if self.compressed_qkv_ffn_residual and not self.compressed_qkv_ffn:
+            raise ValueError(
+                "compressed_qkv_ffn_residual requires compressed_qkv_ffn=True")
+        if self.compressed_qkv_ffn_prenorm and not (
+            self.compressed_qkv_ffn and self.compressed_qkv_ffn_residual
+        ):
+            raise ValueError(
+                "compressed_qkv_ffn_prenorm is currently defined only "
+                "for the residual Q/K/V FFN variant")
 
         # --- CCA ---
         self.use_cca = use_cca
@@ -376,6 +389,15 @@ class HelixConfig(PretrainedConfig):
     @property
     def head_dim(self) -> int:
         return self.d_model // self.n_heads
+
+    @property
+    def compressed_qkv_ffn_mode(self) -> str:
+        """Single resolved label suitable for resolved-config/run logging."""
+        if not self.compressed_qkv_ffn:
+            return "off"
+        if self.compressed_qkv_ffn_residual:
+            return "residual_prenorm" if self.compressed_qkv_ffn_prenorm else "residual"
+        return "replace"
 
     @property
     def loop_dim(self) -> int:
