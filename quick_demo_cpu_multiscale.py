@@ -56,7 +56,7 @@ def main():
         # down-projection. Width follows ffn_expansion (matched-ratio default,
         # here 2.0 * Dc = 256); set compressed_ffn_dim explicitly to override.
         compressed_qkv_ffn=True,
-        compressed_qkv_ffn_residual=True,
+        compressed_qkv_ffn_residual=False,
         compressed_qkv_ffn_prenorm=True,
         consensus_type="cosine",
         corrector_type="ffn",
