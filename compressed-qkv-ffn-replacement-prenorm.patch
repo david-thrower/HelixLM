@@ -1,0 +1,84 @@
+diff --git a/helix_lm/config.py b/helix_lm/config.py
+index ea8b2ee..c5905a5 100644
+--- a/helix_lm/config.py
++++ b/helix_lm/config.py
+@@ -85,7 +85,7 @@ class HelixConfig(PretrainedConfig):
+         compressed_qkv_ffn: bool = False,        # ABLATION: per-component q/k/v FFNs after the compressed down-proj
+         compressed_ffn_dim: Optional[int] = None,  # hidden width of each; None -> follow ffn_expansion
+         compressed_qkv_ffn_residual: bool = False,  # projection + FFN(projection), identity-initialized
+-        compressed_qkv_ffn_prenorm: bool = False,   # RMSNorm inside residual FFN branch only
++        compressed_qkv_ffn_prenorm: bool = False,   # RMSNorm inside the FFN branch only
+ 
+         # --- SSM (Mamba-2 SSD) ---
+         use_ssm: bool = False,
+@@ -230,12 +230,9 @@ class HelixConfig(PretrainedConfig):
+         if self.compressed_qkv_ffn_residual and not self.compressed_qkv_ffn:
+             raise ValueError(
+                 "compressed_qkv_ffn_residual requires compressed_qkv_ffn=True")
+-        if self.compressed_qkv_ffn_prenorm and not (
+-            self.compressed_qkv_ffn and self.compressed_qkv_ffn_residual
+-        ):
++        if self.compressed_qkv_ffn_prenorm and not self.compressed_qkv_ffn:
+             raise ValueError(
+-                "compressed_qkv_ffn_prenorm is currently defined only "
+-                "for the residual Q/K/V FFN variant")
++                "compressed_qkv_ffn_prenorm requires compressed_qkv_ffn=True")
+ 
+         # --- CCA ---
+         self.use_cca = use_cca
+@@ -397,7 +394,7 @@ class HelixConfig(PretrainedConfig):
+             return "off"
+         if self.compressed_qkv_ffn_residual:
+             return "residual_prenorm" if self.compressed_qkv_ffn_prenorm else "residual"
+-        return "replace"
++        return "replace_prenorm" if self.compressed_qkv_ffn_prenorm else "replace"
+ 
+     @property
+     def loop_dim(self) -> int:
+diff --git a/helix_lm/nodes.py b/helix_lm/nodes.py
+index 2a1fa81..cb26b3f 100644
+--- a/helix_lm/nodes.py
++++ b/helix_lm/nodes.py
+@@ -17,8 +17,8 @@ ABLATION (compressed_qkv_ffn):
+   each for the read attention's q, k, and v tensors, applied after the
+   per-view read projections and before memory-read attention. Supports
+   replacement and identity-initialized residual variants, with optional
+-  prenorm confined to the residual FFN branch. Off by default; when off
+-  the module is bit-identical to the baseline.
++  prenorm confined to the FFN branch. Off by default; when off the module
++  is bit-identical to the baseline.
+ """
+ import math
+ import torch
+@@ -183,6 +183,7 @@ class _ECMSAMemoryBase(HeteroNode):
+         # memory-read attention. Shared across views. Modes are:
+         #   off:               q/k/v projections unchanged
+         #   replace:           q/k/v = FFN(projection)
++        #   replace_prenorm:   q/k/v = FFN(RMSNorm(projection))
+         #   residual:          q/k/v = projection + FFN(projection)
+         #   residual_prenorm:  q/k/v = projection + FFN(RMSNorm(projection))
+         # Residual variants zero-initialize each output projection, so their
+@@ -194,12 +195,9 @@ class _ECMSAMemoryBase(HeteroNode):
+         if self.compressed_qkv_ffn_residual and not self.compressed_qkv_ffn:
+             raise ValueError(
+                 "compressed_qkv_ffn_residual requires compressed_qkv_ffn=True")
+-        if self.compressed_qkv_ffn_prenorm and not (
+-            self.compressed_qkv_ffn and self.compressed_qkv_ffn_residual
+-        ):
++        if self.compressed_qkv_ffn_prenorm and not self.compressed_qkv_ffn:
+             raise ValueError(
+-                "compressed_qkv_ffn_prenorm is currently defined only "
+-                "for the residual Q/K/V FFN variant")
++                "compressed_qkv_ffn_prenorm requires compressed_qkv_ffn=True")
+         if self.compressed_qkv_ffn:
+             ffn_hidden = (compressed_ffn_dim if compressed_ffn_dim is not None
+                           else 2 * Dc)
+@@ -269,7 +267,7 @@ class _ECMSAMemoryBase(HeteroNode):
+             return "off"
+         if self.compressed_qkv_ffn_residual:
+             return "residual_prenorm" if self.compressed_qkv_ffn_prenorm else "residual"
+-        return "replace"
++        return "replace_prenorm" if self.compressed_qkv_ffn_prenorm else "replace"
+ 
+     def _apply_compressed_path_ffn(
+         self,

@@ -85,7 +85,7 @@ class HelixConfig(PretrainedConfig):
         compressed_qkv_ffn: bool = False,        # ABLATION: per-component q/k/v FFNs after the compressed down-proj
         compressed_ffn_dim: Optional[int] = None,  # hidden width of each; None -> follow ffn_expansion
         compressed_qkv_ffn_residual: bool = False,  # projection + FFN(projection), identity-initialized
-        compressed_qkv_ffn_prenorm: bool = False,   # RMSNorm inside residual FFN branch only
+        compressed_qkv_ffn_prenorm: bool = False,   # RMSNorm inside the FFN branch only
 
         # --- SSM (Mamba-2 SSD) ---
         use_ssm: bool = False,
@@ -230,12 +230,9 @@ class HelixConfig(PretrainedConfig):
         if self.compressed_qkv_ffn_residual and not self.compressed_qkv_ffn:
             raise ValueError(
                 "compressed_qkv_ffn_residual requires compressed_qkv_ffn=True")
-        if self.compressed_qkv_ffn_prenorm and not (
-            self.compressed_qkv_ffn and self.compressed_qkv_ffn_residual
-        ):
+        if self.compressed_qkv_ffn_prenorm and not self.compressed_qkv_ffn:
             raise ValueError(
-                "compressed_qkv_ffn_prenorm is currently defined only "
-                "for the residual Q/K/V FFN variant")
+                "compressed_qkv_ffn_prenorm requires compressed_qkv_ffn=True")
 
         # --- CCA ---
         self.use_cca = use_cca
@@ -397,7 +394,7 @@ class HelixConfig(PretrainedConfig):
             return "off"
         if self.compressed_qkv_ffn_residual:
             return "residual_prenorm" if self.compressed_qkv_ffn_prenorm else "residual"
-        return "replace"
+        return "replace_prenorm" if self.compressed_qkv_ffn_prenorm else "replace"
 
     @property
     def loop_dim(self) -> int:

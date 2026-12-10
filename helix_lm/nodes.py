@@ -17,8 +17,8 @@ ABLATION (compressed_qkv_ffn):
   each for the read attention's q, k, and v tensors, applied after the
   per-view read projections and before memory-read attention. Supports
   replacement and identity-initialized residual variants, with optional
-  prenorm confined to the residual FFN branch. Off by default; when off
-  the module is bit-identical to the baseline.
+  prenorm confined to the FFN branch. Off by default; when off the module
+  is bit-identical to the baseline.
 """
 import math
 import torch
@@ -183,6 +183,7 @@ class _ECMSAMemoryBase(HeteroNode):
         # memory-read attention. Shared across views. Modes are:
         #   off:               q/k/v projections unchanged
         #   replace:           q/k/v = FFN(projection)
+        #   replace_prenorm:   q/k/v = FFN(RMSNorm(projection))
         #   residual:          q/k/v = projection + FFN(projection)
         #   residual_prenorm:  q/k/v = projection + FFN(RMSNorm(projection))
         # Residual variants zero-initialize each output projection, so their
@@ -194,12 +195,9 @@ class _ECMSAMemoryBase(HeteroNode):
         if self.compressed_qkv_ffn_residual and not self.compressed_qkv_ffn:
             raise ValueError(
                 "compressed_qkv_ffn_residual requires compressed_qkv_ffn=True")
-        if self.compressed_qkv_ffn_prenorm and not (
-            self.compressed_qkv_ffn and self.compressed_qkv_ffn_residual
-        ):
+        if self.compressed_qkv_ffn_prenorm and not self.compressed_qkv_ffn:
             raise ValueError(
-                "compressed_qkv_ffn_prenorm is currently defined only "
-                "for the residual Q/K/V FFN variant")
+                "compressed_qkv_ffn_prenorm requires compressed_qkv_ffn=True")
         if self.compressed_qkv_ffn:
             ffn_hidden = (compressed_ffn_dim if compressed_ffn_dim is not None
                           else 2 * Dc)
@@ -269,7 +267,7 @@ class _ECMSAMemoryBase(HeteroNode):
             return "off"
         if self.compressed_qkv_ffn_residual:
             return "residual_prenorm" if self.compressed_qkv_ffn_prenorm else "residual"
-        return "replace"
+        return "replace_prenorm" if self.compressed_qkv_ffn_prenorm else "replace"
 
     def _apply_compressed_path_ffn(
         self,
