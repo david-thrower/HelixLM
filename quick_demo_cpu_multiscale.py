@@ -58,7 +58,7 @@ def main():
         compressed_qkv_ffn=True,
         compressed_qkv_ffn_residual=True,
         compressed_qkv_ffn_prenorm=True,
-i        consensus_type="cosine",
+        consensus_type="cosine",
         corrector_type="ffn",
         dropout=0.1,
         attn_dropout=0.1,
