@@ -116,6 +116,11 @@ class _ECMSAMemoryBase(HeteroNode):
         compressed_ffn_dim: Optional[int] = None,
         compressed_qkv_ffn_residual: bool = False,
         compressed_qkv_ffn_prenorm: bool = False,
+        episodic_hot_cache: bool = False,
+        episodic_hot_blocks: int = 1,
+        episodic_rehearsal_history: int = 10,
+        episodic_rehearsal_replicas: int = 4,
+        episodic_rehearsal_noise_std: float = 0.05,
     ):
         super().__init__(d_model)
         if d_model % n_heads != 0:
@@ -138,6 +143,19 @@ class _ECMSAMemoryBase(HeteroNode):
         if self.memory_block <= 0:
             raise ValueError("compressed_stride must be positive when supplied")
         self.compressed_stride = compressed_stride
+        self.episodic_hot_cache = bool(episodic_hot_cache)
+        self.episodic_hot_blocks = int(episodic_hot_blocks)
+        self.episodic_rehearsal_history = int(episodic_rehearsal_history)
+        self.episodic_rehearsal_replicas = int(episodic_rehearsal_replicas)
+        self.episodic_rehearsal_noise_std = float(episodic_rehearsal_noise_std)
+        if self.episodic_hot_blocks < 1:
+            raise ValueError("episodic_hot_blocks must be at least 1")
+        if self.episodic_rehearsal_history < 0:
+            raise ValueError("episodic_rehearsal_history must be non-negative")
+        if self.episodic_rehearsal_replicas < 1:
+            raise ValueError("episodic_rehearsal_replicas must be at least 1")
+        if self.episodic_rehearsal_noise_std < 0:
+            raise ValueError("episodic_rehearsal_noise_std must be non-negative")
         # Accepted for config compatibility. Strategy 1 is always exact-sliding;
         # Strategy 2 is always block-causal with a strictly lagged memory.
         self.sliding_windows = bool(sliding_windows)
@@ -154,6 +172,19 @@ class _ECMSAMemoryBase(HeteroNode):
         self.compressed_dim = Dc
         self.compressed_heads = c_heads
         self.compressed_head_dim = Dc // c_heads
+
+        # Fixed noise codes make overflow consolidation reproducible and keep
+        # appended future tokens from changing earlier writes. Block-dependent
+        # rolls/signs diversify the codes without consuming the global RNG.
+        if self.episodic_hot_cache and self.episodic_rehearsal_noise_std > 0:
+            generator = torch.Generator().manual_seed(0xECA51C)
+            noise = torch.randn(
+                self.episodic_rehearsal_replicas,
+                self.memory_block,
+                Dc,
+                generator=generator,
+            )
+            self.register_buffer("episodic_rehearsal_noise", noise, persistent=False)
 
         # Exact-local attention in Strategy 1; conditioned block MHA in Strategy 2.
         self.qkv_proj = nn.Linear(d_model, 3 * d_model)
@@ -412,8 +443,79 @@ class _ECMSAMemoryBase(HeteroNode):
         out = torch.where(query_valid.unsqueeze(-1), out, torch.zeros_like(out))
         return out.view(B, J, self.memory_slots, Dc), block_has.view(B, J)
 
+    def _latent_update(self, M, M_valid, S, has):
+        """Apply the canonical fixed-slot writer for one selected block."""
+        B, _, Dc = M.shape
+        H, Dh = self.compressed_heads, self.compressed_head_dim
+        next_valid = M_valid | has[:, None]
+        q = self.update_q(M).view(B, self.memory_slots, H, Dh).transpose(1, 2).contiguous()
+        kv = self.update_kv(S).view(B, self.memory_slots, 2, H, Dh)
+        k, v = kv.unbind(2)
+        k = k.transpose(1, 2).contiguous()
+        v = v.transpose(1, 2).contiguous()
+        key_valid = has[:, None].expand(B, self.memory_slots)
+        delta = self._safe_attention(q, k, v, None, key_valid, next_valid)
+        delta = delta.transpose(1, 2).reshape(B, self.memory_slots, Dc)
+        delta = self.update_out(delta)
+        gate = torch.sigmoid(self.update_gate(torch.cat([M, S], dim=-1)))
+        candidate = self.memory_norm(M + gate * delta)
+        M = torch.where(has[:, None, None], candidate, M)
+        M = self._check_finite_output(M, next_valid, "memory update")
+        M = torch.where(next_valid.unsqueeze(-1), M, torch.zeros_like(M))
+        return M, next_valid
+
+    def _consolidate_rehearsal(self, rehearsal):
+        """Pool clean overflow records plus deterministic noisy replicas.
+
+        Each tuple is (clean block activations, valid tokens, original block
+        index). Noise is regenerated from fixed codes, never accumulated on
+        top of a previously noised rehearsal. Averaging is per consolidation
+        event, so a larger rehearsal buffer does not scale the write by its
+        record count. Repeated writes across events are the intended rehearsal.
+        """
+        noisy_blocks, replica_valid = [], []
+        for clean, valid, block_index in rehearsal:
+            for replica in range(self.episodic_rehearsal_replicas):
+                noisy = clean
+                if self.episodic_rehearsal_noise_std > 0:
+                    code = self.episodic_rehearsal_noise[replica].to(dtype=clean.dtype)
+                    token_shift = (block_index * (replica + 1)) % self.memory_block
+                    dim_shift = (block_index * 17 + replica * 31) % self.compressed_dim
+                    code = torch.roll(code, shifts=(token_shift, dim_shift), dims=(0, 1))
+                    if (block_index + replica) % 2:
+                        code = -code
+                    noisy = clean + self.episodic_rehearsal_noise_std * code.unsqueeze(0)
+                noisy_blocks.append(noisy)
+                replica_valid.append(valid)
+        stacked = torch.stack(noisy_blocks, dim=1)
+        stacked_valid = torch.stack(replica_valid, dim=1)
+        summaries, block_has = self._summarize_blocks(stacked, stacked_valid)
+        weights = block_has.to(summaries.dtype)
+        count = weights.sum(dim=1)
+        S = (summaries * weights[:, :, None, None]).sum(dim=1)
+        S = S / count.clamp_min(1.0)[:, None, None]
+        return S, count > 0
+
+    def _hot_history(self, z, hot):
+        """Pad the variable-length hot list to a compile-time fixed shape."""
+        B, _, Dc = z.shape
+        W = self.memory_block
+        missing = self.episodic_hot_blocks - len(hot)
+        memory_parts = [z.new_zeros(B, W, Dc) for _ in range(missing)]
+        valid_parts = [torch.zeros(B, W, dtype=torch.bool, device=z.device)
+                       for _ in range(missing)]
+        memory_parts.extend(record[0] for record in hot)
+        valid_parts.extend(record[1] for record in hot)
+        return torch.cat(memory_parts, dim=1), torch.cat(valid_parts, dim=1)
+
     def _memory_scan(self, z, valid):
-        """Return M[j-1] and its validity for every block j."""
+        """Return strictly lagged latent/hot memory for every block.
+
+        Canonical mode is unchanged. The opt-in episodic mode retains exact
+        post-projection tokens for recent blocks and writes latent memory only
+        when the hot cache overflows. The new overflow record and up to the
+        configured number of previous clean overflow records are rehearsed.
+        """
         B, T, Dc = z.shape
         W = self.memory_block
         z_pad, pad_len = self._pad_to_window(z, W)
@@ -424,34 +526,57 @@ class _ECMSAMemoryBase(HeteroNode):
         z_pad = torch.where(valid.unsqueeze(-1), z_pad, torch.zeros_like(z_pad))
         z_blocks = z_pad.view(B, J, W, Dc)
         valid_blocks = valid.view(B, J, W)
-        summaries, block_has = self._summarize_blocks(z_blocks, valid_blocks)
+        block_has = valid_blocks.any(dim=-1)
+        summaries = None
+        if not self.episodic_hot_cache:
+            summaries, block_has = self._summarize_blocks(z_blocks, valid_blocks)
 
         M = z.new_zeros(B, self.memory_slots, Dc)
         M_valid = torch.zeros(B, self.memory_slots, dtype=torch.bool, device=z.device)
         history, history_valid = [], []
+        hot, rehearsal = [], []
         H, Dh = self.compressed_heads, self.compressed_head_dim
         for j in range(J):
             # What block j is allowed to read: state before writing block j.
-            history.append(M)
-            history_valid.append(M_valid)
-            S = summaries[:, j]
+            if self.episodic_hot_cache:
+                hot_memory, hot_valid = self._hot_history(z, hot)
+                history.append(torch.cat([M, hot_memory], dim=1))
+                history_valid.append(torch.cat([M_valid, hot_valid], dim=1))
+            else:
+                history.append(M)
+                history_valid.append(M_valid)
             has = block_has[:, j]
-            next_valid = M_valid | has[:, None]
-            q = self.update_q(M).view(B, self.memory_slots, H, Dh).transpose(1, 2).contiguous()
-            kv = self.update_kv(S).view(B, self.memory_slots, 2, H, Dh)
-            k, v = kv.unbind(2)
-            k = k.transpose(1, 2).contiguous()
-            v = v.transpose(1, 2).contiguous()
-            key_valid = has[:, None].expand(B, self.memory_slots)
-            delta = self._safe_attention(q, k, v, None, key_valid, next_valid)
-            delta = delta.transpose(1, 2).reshape(B, self.memory_slots, Dc)
-            delta = self.update_out(delta)
-            gate = torch.sigmoid(self.update_gate(torch.cat([M, S], dim=-1)))
-            candidate = self.memory_norm(M + gate * delta)
-            M = torch.where(has[:, None, None], candidate, M)
-            M = self._check_finite_output(M, next_valid, "memory update")
-            M = torch.where(next_valid.unsqueeze(-1), M, torch.zeros_like(M))
-            M_valid = next_valid
+            if not self.episodic_hot_cache:
+                # Keep the canonical operation order unchanged when disabled.
+                S = summaries[:, j]
+                next_valid = M_valid | has[:, None]
+                q = self.update_q(M).view(B, self.memory_slots, H, Dh).transpose(1, 2).contiguous()
+                kv = self.update_kv(S).view(B, self.memory_slots, 2, H, Dh)
+                k, v = kv.unbind(2)
+                k = k.transpose(1, 2).contiguous()
+                v = v.transpose(1, 2).contiguous()
+                key_valid = has[:, None].expand(B, self.memory_slots)
+                delta = self._safe_attention(q, k, v, None, key_valid, next_valid)
+                delta = delta.transpose(1, 2).reshape(B, self.memory_slots, Dc)
+                delta = self.update_out(delta)
+                gate = torch.sigmoid(self.update_gate(torch.cat([M, S], dim=-1)))
+                candidate = self.memory_norm(M + gate * delta)
+                M = torch.where(has[:, None, None], candidate, M)
+                M = self._check_finite_output(M, next_valid, "memory update")
+                M = torch.where(next_valid.unsqueeze(-1), M, torch.zeros_like(M))
+                M_valid = next_valid
+                continue
+
+            hot.append((z_blocks[:, j], valid_blocks[:, j], j))
+            if len(hot) <= self.episodic_hot_blocks:
+                continue
+            overflow = hot.pop(0)
+            rehearsal.append(overflow)
+            rehearsal = rehearsal[-(self.episodic_rehearsal_history + 1):]
+            S, rehearsal_has = self._consolidate_rehearsal(rehearsal)
+            # An invalid/padded current block cannot cause an eviction write.
+            has = has & rehearsal_has
+            M, M_valid = self._latent_update(M, M_valid, S, has)
         return torch.stack(history, dim=1), torch.stack(history_valid, dim=1)
 
     def _read_memory(self, z, valid, M_history, M_valid):
@@ -464,8 +589,9 @@ class _ECMSAMemoryBase(HeteroNode):
         if pad_len:
             valid = F.pad(valid, (0, pad_len), value=False)
         N = B * J
-        memory = M_history.reshape(N, self.memory_slots, Dc)
-        memory_valid = M_valid.reshape(N, self.memory_slots)
+        slots = M_history.shape[-2]
+        memory = M_history.reshape(N, slots, Dc)
+        memory_valid = M_valid.reshape(N, slots)
         query_valid = valid.reshape(N, W)
         z_blocks = z_pad.reshape(N, W, Dc)
         H, Dh = self.compressed_heads, self.compressed_head_dim
@@ -489,7 +615,7 @@ class _ECMSAMemoryBase(HeteroNode):
                     v_ffn_in, self.v_path_ffn, getattr(self, "v_path_norm", None))
                 kv = torch.cat([k_ffn_out, v_ffn_out], dim=-1)
             q = q.view(N, W, H, Dh).transpose(1, 2).contiguous()
-            kv = kv.view(N, self.memory_slots, 2, H, Dh)
+            kv = kv.view(N, slots, 2, H, Dh)
             k, v = kv.unbind(2)
             k = k.transpose(1, 2).contiguous()
             v = v.transpose(1, 2).contiguous()

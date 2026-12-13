@@ -58,6 +58,16 @@ def main():
         compressed_qkv_ffn=True,
         compressed_qkv_ffn_residual=True,
         compressed_qkv_ffn_prenorm=True,
+        # ABLATION: one exact previous block is hot-addressable. Overflow is
+        # consolidated with the previous 10 clean overflow records, using four
+        # deterministic replicas per record and fixed-noise std=0.05. Latent
+        # writes remain within-forward state updates; no semantic weights are
+        # updated by overflow itself.
+        episodic_hot_cache=True,
+        episodic_hot_blocks=1,
+        episodic_rehearsal_history=10,
+        episodic_rehearsal_replicas=4,
+        episodic_rehearsal_noise_std=0.05,
         consensus_type="cosine",
         corrector_type="ffn",
         dropout=0.1,
@@ -69,6 +79,18 @@ def main():
     cfg.pad_token_id = tokenizer.pad_token_id
     cfg.eos_token_id = tokenizer.eos_token_id
     cfg.bos_token_id = tokenizer.bos_token_id
+
+    assert cfg.compressed_qkv_ffn_mode == "residual_prenorm"
+    assert cfg.compressed_episodic_mode == "noisy_replicas"
+    print(f"Compressed Q/K/V FFN mode: {cfg.compressed_qkv_ffn_mode}")
+    print(
+        "Episodic overflow mode: "
+        f"{cfg.compressed_episodic_mode} "
+        f"(hot_blocks={cfg.episodic_hot_blocks}, "
+        f"history={cfg.episodic_rehearsal_history}, "
+        f"replicas={cfg.episodic_rehearsal_replicas}, "
+        f"noise_std={cfg.episodic_rehearsal_noise_std})"
+    )
 
     model = HelixForCausalLM(cfg)
     model.forward = torch.compile(model.forward)
@@ -93,15 +115,15 @@ def main():
         train_texts=train_texts,
         val_texts=val_texts,
         tokenizer=tokenizer,
-        output_dir="./checkpoints_multiscale",
+        output_dir="./checkpoints_multiscale_episodic_noisy_rehearsal",
         example_prompts=EXAMPLE_PROMPTS,
         generated_example_length=GENERATED_EXAMPLE_LENGTH,
     )
 
     history = trainer.train(num_epochs=EPOCHS)
 
-    model.save_pretrained("./helix-multiscale-demo")
-    print(f"\nModel saved to ./helix-multiscale-demo")
+    model.save_pretrained("./helix-multiscale-demo-episodic-noisy-rehearsal")
+    print("\nModel saved to ./helix-multiscale-demo-episodic-noisy-rehearsal")
 
     print("\n--- Generation ---")
     prompt = "In 1492,"

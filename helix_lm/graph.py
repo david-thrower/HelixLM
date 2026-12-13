@@ -202,6 +202,14 @@ class HelixGraph(nn.Module):
                         cfg, "compressed_qkv_ffn_residual", False),
                     "compressed_qkv_ffn_prenorm": getattr(
                         cfg, "compressed_qkv_ffn_prenorm", False),
+                    "episodic_hot_cache": getattr(cfg, "episodic_hot_cache", False),
+                    "episodic_hot_blocks": getattr(cfg, "episodic_hot_blocks", 1),
+                    "episodic_rehearsal_history": getattr(
+                        cfg, "episodic_rehearsal_history", 10),
+                    "episodic_rehearsal_replicas": getattr(
+                        cfg, "episodic_rehearsal_replicas", 4),
+                    "episodic_rehearsal_noise_std": getattr(
+                        cfg, "episodic_rehearsal_noise_std", 0.05),
                     # Issue 6: output_ffn_dim intentionally NOT passed.
                 }))
             elif use_full_attn:

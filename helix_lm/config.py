@@ -86,6 +86,11 @@ class HelixConfig(PretrainedConfig):
         compressed_ffn_dim: Optional[int] = None,  # hidden width of each; None -> follow ffn_expansion
         compressed_qkv_ffn_residual: bool = False,  # projection + FFN(projection), identity-initialized
         compressed_qkv_ffn_prenorm: bool = False,   # RMSNorm inside residual FFN branch only
+        episodic_hot_cache: bool = False,            # ABLATION: exact recent blocks + consolidated overflow
+        episodic_hot_blocks: int = 1,                # exact previous memory blocks retained before overflow
+        episodic_rehearsal_history: int = 10,        # previous clean overflow records rehearsed per write
+        episodic_rehearsal_replicas: int = 4,        # deterministic replicas of each rehearsed record
+        episodic_rehearsal_noise_std: float = 0.05,  # 0=clean replicas; >0=noisy consolidation
 
         # --- SSM (Mamba-2 SSD) ---
         use_ssm: bool = False,
@@ -236,6 +241,19 @@ class HelixConfig(PretrainedConfig):
             raise ValueError(
                 "compressed_qkv_ffn_prenorm is currently defined only "
                 "for the residual Q/K/V FFN variant")
+        self.episodic_hot_cache = bool(episodic_hot_cache)
+        self.episodic_hot_blocks = int(episodic_hot_blocks)
+        self.episodic_rehearsal_history = int(episodic_rehearsal_history)
+        self.episodic_rehearsal_replicas = int(episodic_rehearsal_replicas)
+        self.episodic_rehearsal_noise_std = float(episodic_rehearsal_noise_std)
+        if self.episodic_hot_blocks < 1:
+            raise ValueError("episodic_hot_blocks must be at least 1")
+        if self.episodic_rehearsal_history < 0:
+            raise ValueError("episodic_rehearsal_history must be non-negative")
+        if self.episodic_rehearsal_replicas < 1:
+            raise ValueError("episodic_rehearsal_replicas must be at least 1")
+        if self.episodic_rehearsal_noise_std < 0:
+            raise ValueError("episodic_rehearsal_noise_std must be non-negative")
 
         # --- CCA ---
         self.use_cca = use_cca
@@ -398,6 +416,20 @@ class HelixConfig(PretrainedConfig):
         if self.compressed_qkv_ffn_residual:
             return "residual_prenorm" if self.compressed_qkv_ffn_prenorm else "residual"
         return "replace"
+
+    @property
+    def compressed_episodic_mode(self) -> str:
+        """Resolved overflow-consolidation arm for resolved-config logging."""
+        if not self.episodic_hot_cache:
+            return "off"
+        if self.episodic_rehearsal_noise_std > 0:
+            return ("noisy_replicas" if self.episodic_rehearsal_replicas > 1
+                    else "noisy_single")
+        if self.episodic_rehearsal_replicas > 1:
+            return "clean_replicas"
+        if self.episodic_rehearsal_history > 0:
+            return "clean_rehearsal"
+        return "clean_single"
 
     @property
     def loop_dim(self) -> int:
