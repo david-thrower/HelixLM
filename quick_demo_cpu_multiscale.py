@@ -34,7 +34,7 @@ def main():
     random.seed(42)
     torch.manual_seed(42)
 
-    tokenizer = HelixTokenizer("gpt2")
+    tokenizer = HelixTokenizer("HuggingFaceTB/SmolLM3-3B")
     vocab_size = len(tokenizer)
     print(f"Vocab size: {vocab_size}")
 
