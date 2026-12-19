@@ -19,7 +19,7 @@ from helix_lm import HelixConfig, HelixForCausalLM, HelixTokenizer, PretrainTrai
 
 EPOCHS = 2
 MAX_SEQ_LEN = 96
-NUM_SAMPLES = 2500 # 12999 # .....  2500 is about 1_247_904 tokens in this longer sequence dataser, about the same number of tokens as 12999 rows of 96 seq len ...
+NUM_SAMPLES = 500 # 2500 # 12999 # .....  2500 was an estimate of 1_247_904 tokens in this longer sequence dataser, about the same number of tokens as 12999 rows of 96 seq len ...
 VAL_SPLIT = 0.1
 
 EXAMPLE_PROMPTS = [
