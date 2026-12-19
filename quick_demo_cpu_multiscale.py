@@ -19,7 +19,7 @@ from helix_lm import HelixConfig, HelixForCausalLM, HelixTokenizer, PretrainTrai
 
 EPOCHS = 2
 MAX_SEQ_LEN = 96
-NUM_SAMPLES = 2500 # 12999 # .....  2500 is about 1_247_904 tokens in this longer sequence dataser, about the same number of tokens as 12999 rows of 96 seq len ...
+NUM_SAMPLES = 12999 # 8666 # 2600
 VAL_SPLIT = 0.1
 
 EXAMPLE_PROMPTS = [
@@ -98,8 +98,8 @@ def main():
     print(f"Parameters: {params['total']:,}")
 
     # Data
-    ds = load_dataset("david-thrower/HelixLM-tiny-5.0Mt-9125pt-715it-20260427")
-    texts = ds["pretrain_train"]['text'][:NUM_SAMPLES]
+    ds = load_dataset("david-thrower/tiny-stories-mini-96-seq-len-50000-samples")
+    texts = ds['train']['text'][:NUM_SAMPLES]
 
     random.seed(42)
     random.shuffle(texts)
