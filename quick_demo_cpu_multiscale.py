@@ -70,8 +70,8 @@ def main():
         episodic_rehearsal_noise_std=0.05,
         consensus_type="cosine",
         corrector_type="ffn",
-        dropout=0.1,
-        attn_dropout=0.1,
+        dropout=0.005,
+        attn_dropout=0.01,
         warmup_steps=30,
         lr=5e-4
     )
