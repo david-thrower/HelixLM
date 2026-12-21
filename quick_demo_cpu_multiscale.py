@@ -19,7 +19,7 @@ from helix_lm import HelixConfig, HelixForCausalLM, HelixTokenizer, PretrainTrai
 
 EPOCHS = 2
 MAX_SEQ_LEN = 96
-NUM_SAMPLES = 1000
+NUM_SAMPLES = 740
 VAL_SPLIT = 0.1
 
 EXAMPLE_PROMPTS = [
