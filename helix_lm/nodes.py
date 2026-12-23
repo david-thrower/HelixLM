@@ -202,11 +202,6 @@ class _ECMSAMemoryBase(HeteroNode):
         self.update_out = nn.Linear(Dc, Dc)
         self.update_gate = nn.Linear(2 * Dc, Dc)
         self.memory_norm = RMSNorm(Dc)
-        # Bound the consolidation write gain. The rehearsal mean below divides by
-        # the number of valid records (1 -> 44 as the buffer fills), so without a
-        # norm the cold-memory write strength is a function of buffer fill state
-        # and of drift in the projected-activation scale.
-        self.write_norm = RMSNorm(Dc)
 
         # V independent content-addressed reads from the same memory bank.
         self.read_q = nn.ModuleList([nn.Linear(Dc, Dc) for _ in range(self.compressed_views)])
@@ -498,12 +493,7 @@ class _ECMSAMemoryBase(HeteroNode):
         weights = block_has.to(summaries.dtype)
         count = weights.sum(dim=1)
         S = (summaries * weights[:, :, None, None]).sum(dim=1)
-        S = S / count.clamp_min(1.0)[:, None, None]
-        # Mean-over-buffer keeps the write magnitude tied to how many records have
-        # accumulated. Normalising here makes the consolidation gain independent of
-        # both the fill state and the activation scale, so the writer sees a
-        # consistent signal at eviction 1 and at eviction 1000.
-        S = self.write_norm(S)
+        S = S / count.clamp_min(1.0).sqrt()[:, None, None]
         return S, count > 0
 
     def _hot_history(self, z, hot):
