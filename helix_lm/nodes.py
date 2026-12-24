@@ -202,6 +202,17 @@ class _ECMSAMemoryBase(HeteroNode):
         self.update_out = nn.Linear(Dc, Dc)
         self.update_gate = nn.Linear(2 * Dc, Dc)
         self.memory_norm = RMSNorm(Dc)
+        # QK-norm: bound the pool and update attention logits. Pool K,
+        # pool_query and update_kv receive no normalisation, so their pre-softmax
+        # logits grow with weight norm - lambda_max rises from 10-27 at 10M
+        # tokens to ~194 at scale. Per-head RMSNorm over compressed_head_dim,
+        # gain initialised to 1. The Dh ** -0.5 scale is kept: it was present,
+        # the bound is what was missing. Empty rows are masked downstream, so
+        # S == 0 stays safe.
+        self.pool_q_norm = RMSNorm(self.compressed_head_dim)
+        self.pool_k_norm = RMSNorm(self.compressed_head_dim)
+        self.update_q_norm = RMSNorm(self.compressed_head_dim)
+        self.update_k_norm = RMSNorm(self.compressed_head_dim)
 
         # V independent content-addressed reads from the same memory bank.
         self.read_q = nn.ModuleList([nn.Linear(Dc, Dc) for _ in range(self.compressed_views)])
@@ -436,6 +447,8 @@ class _ECMSAMemoryBase(HeteroNode):
         q = self.pool_query.view(1, self.memory_slots, self.compressed_heads,
                                  self.compressed_head_dim).expand(N, -1, -1, -1)
         q = q.transpose(1, 2).contiguous()
+        k = self.pool_k_norm(k)
+        q = self.pool_q_norm(q)
         query_valid = block_has[:, None].expand(N, self.memory_slots)
         out = self._safe_attention(q, k, v, None, valid, query_valid)
         out = out.transpose(1, 2).reshape(N, self.memory_slots, Dc)
@@ -453,6 +466,8 @@ class _ECMSAMemoryBase(HeteroNode):
         k, v = kv.unbind(2)
         k = k.transpose(1, 2).contiguous()
         v = v.transpose(1, 2).contiguous()
+        k = self.update_k_norm(k)
+        q = self.update_q_norm(q)
         key_valid = has[:, None].expand(B, self.memory_slots)
         delta = self._safe_attention(q, k, v, None, key_valid, next_valid)
         delta = delta.transpose(1, 2).reshape(B, self.memory_slots, Dc)
@@ -555,6 +570,8 @@ class _ECMSAMemoryBase(HeteroNode):
                 k, v = kv.unbind(2)
                 k = k.transpose(1, 2).contiguous()
                 v = v.transpose(1, 2).contiguous()
+                k = self.update_k_norm(k)
+                q = self.update_q_norm(q)
                 key_valid = has[:, None].expand(B, self.memory_slots)
                 delta = self._safe_attention(q, k, v, None, key_valid, next_valid)
                 delta = delta.transpose(1, 2).reshape(B, self.memory_slots, Dc)
