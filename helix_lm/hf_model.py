@@ -168,6 +168,10 @@ class HelixForCausalLM(HelixPreTrainedModel, GenerationMixin):
         super().__init__(config)
         self.config = config
 
+        # F4: eval-only layout canonicalisation (set False to get the raw layout
+        # back). Instance attribute, same default value as the old class attribute.
+        self.canonical_eval_layout = True
+
         # Hard-enforce: this model has no KV-cache
         self.config.use_cache = False
 
@@ -258,8 +262,10 @@ class HelixForCausalLM(HelixPreTrainedModel, GenerationMixin):
         paths, giving ~2x stronger training signal.  Adding e.detach() was
         tested and causes ~2x PPL regression (train PPL ~29 vs ~15 baseline).
 
-        Note: model.py uses recurrent(e, e.detach()), but HelixForCausalLM
-        is the primary training interface — its behavior is the sacred baseline.
+        Note: model.py's HelixLMCore.forward also passes recurrent(e, e); an
+        earlier revision of this note claimed recurrent(e, e.detach()) and was
+        wrong. HelixForCausalLM is the primary training interface — its behavior
+        is the sacred baseline.
         """
         return_dict = return_dict if return_dict is not None else getattr(self.config, "return_dict", True)
         # IGNORE use_cache -- this model has no KV-cache
@@ -321,8 +327,11 @@ class HelixForCausalLM(HelixPreTrainedModel, GenerationMixin):
             attentions=None,
         )
 
-    # Eval-only layout canonicalisation (set False to get the raw layout back).
-    canonical_eval_layout = True
+    # F4: eval-only layout canonicalisation used to be a bare class attribute,
+    # so `model.canonical_eval_layout = False` (the documented kill switch) set an
+    # instance attribute that nothing distinguished from the default and the
+    # value was invisible in `repr`/state dicts. It is now an instance attribute
+    # set in __init__ with the same value (True).
 
     def _canonical_eval_hidden(
         self,

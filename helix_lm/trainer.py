@@ -416,6 +416,8 @@ class Trainer:
         skipped_batches = 0
         epoch_start = time.time()
         tokens_seen = 0
+        # F2: timestamp of the previous batch, for instantaneous tok/s.
+        _last_batch_time = time.time()
 
         self.optimizer.zero_grad()
 
@@ -427,6 +429,7 @@ class Trainer:
                 len(self.train_loader) / self.grad_accum_steps
             )
             total_optimizer_steps = steps_per_epoch * self.cfg.epochs
+            self._warn_if_lr_never_decays("cosine")
             self.scheduler = get_cosine_schedule_with_warmup(
                 self.optimizer,
                 num_warmup_steps=self._scheduler_warmup,
@@ -513,11 +516,18 @@ class Trainer:
                 accum_count = 0
                 group_weight = 0.0
 
-            # Live progress bar update
+            # Live progress bar update. F2: instantaneous throughput of THIS
+            # batch (tokens / time since the previous batch). The old
+            # tokens_seen/epoch-elapsed average lags every real speed change
+            # and creeps upward all epoch. Cosmetic: nothing below feeds the
+            # optimiser, the scheduler or the reported epoch metrics.
             avg = total_loss / max(raw_count, 1)
             lr = self.scheduler.get_last_lr()[0]
-            elapsed = time.time() - epoch_start
-            tok_per_sec = tokens_seen / max(elapsed, 1e-6)
+            batch_tokens = int(input_ids.numel())
+            now = time.time()
+            batch_seconds = max(now - _last_batch_time, 1e-6)
+            _last_batch_time = now
+            tok_per_sec = batch_tokens / batch_seconds
             pbar.set_postfix({
                 "loss": f"{avg:.4f}",
                 "ppl": f"{compute_perplexity(avg):.2f}",
@@ -1180,7 +1190,14 @@ class PretrainTrainer(Trainer):
         if self.validation_batches is not None and self.validation_batches <= 0:
             raise ValueError("validation_batches must be positive")
         self.evaluation_callback = evaluation_callback
+        # F7: PretrainTrainer's constructor default min_lr_ratio=1.0 means "no
+        # decay". An explicit cfg.min_lr_ratio wins over that default (the default
+        # value itself is unchanged), so a config can ask for decay at all.
+        _cfg_min_lr_ratio = getattr(cfg, "min_lr_ratio", None)
+        if _cfg_min_lr_ratio is not None and float(min_lr_ratio) == 1.0:
+            min_lr_ratio = float(_cfg_min_lr_ratio)
         self._scheduler_min_lr = min_lr_ratio if total_optimizer_steps is not None else 1.0
+        self._lr_decay_warned = False
 
         self.count_first = count_first
         self._known_train_batches = len(self.train_loader) if self._indexed_train else None
@@ -1401,6 +1418,24 @@ class PretrainTrainer(Trainer):
             count += 1
         return count
 
+    def _warn_if_lr_never_decays(self, schedule: str) -> None:
+        """F7: cosine had no guard equivalent to the WSD one at the scheduler
+        construction sites, so min_lr_ratio=1.0 (the constructor default) ran a
+        warmup into a constant LR while the config still said 'cosine'. Warn once;
+        do not raise, because a constant LR is legitimate when it is intended."""
+        if str(schedule) not in ("cosine", "wsd"):
+            return
+        if float(self._scheduler_min_lr) < 1.0 or self._lr_decay_warned:
+            return
+        self._lr_decay_warned = True
+        warnings.warn(
+            f"lr_schedule={schedule!r} with min_lr_ratio="
+            f"{float(self._scheduler_min_lr)} never decays: the LR is constant after "
+            "warmup. Pass min_lr_ratio < 1 (or cfg.min_lr_ratio) for a real decay; "
+            "PretrainTrainer's constructor default is 1.0.",
+            stacklevel=2,
+        )
+
     def _scheduler_config(self) -> Dict[str, Any]:
         return {
             "total_optimizer_steps": (
@@ -1535,6 +1570,8 @@ class PretrainTrainer(Trainer):
         skipped_batches = 0
         epoch_start = time.time()
         tokens_seen = 0
+        # F2: timestamp of the previous batch, for instantaneous tok/s.
+        _last_batch_time = time.time()
         causal_targets_seen = 0
         group_loss_weighted = 0.0
         group_targets = 0
@@ -1548,6 +1585,7 @@ class PretrainTrainer(Trainer):
         if self.scheduler is None:
             total_steps = self.total_optimizer_steps if self.total_optimizer_steps is not None else 10**9
             schedule = getattr(self.cfg, "lr_schedule", "cosine")
+            self._warn_if_lr_never_decays(schedule)
             if schedule == "wsd":
                 # WSD needs a real horizon: with total_steps=None (1e9) it would
                 # sit at peak LR forever, which is the failure it exists to fix.
@@ -1737,11 +1775,15 @@ class PretrainTrainer(Trainer):
                     step_limit_reached = True
                     break
 
-            # Progress bar update
+            # Progress bar update. F2: instantaneous batch throughput, not the
+            # cumulative tokens_seen/epoch-elapsed average (cosmetic only).
             avg = total_loss / max(raw_count, 1)
             lr = self.scheduler.get_last_lr()[0]
-            elapsed = time.time() - epoch_start
-            tok_per_sec = tokens_seen / max(elapsed, 1e-6)
+            batch_tokens = int(input_ids.numel())
+            now = time.time()
+            batch_seconds = max(now - _last_batch_time, 1e-6)
+            _last_batch_time = now
+            tok_per_sec = batch_tokens / batch_seconds
             pbar.set_postfix({
                 "loss": f"{avg:.4f}",
                 "ppl": f"{compute_perplexity(avg):.2f}",

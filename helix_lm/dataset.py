@@ -1292,10 +1292,13 @@ def _handle_streaming_iterable(
             prefetch_factor=prefetch_factor,
             persistent_workers=persistent_workers,
         )
-        # Linux optimization: use fork for faster worker spawning
+        # Issue #44 / #82 Flag 1: 'fork' workers inherit the parent's torch/CUDA
+        # state and can deadlock once they outlive a fork (persistent_workers).
+        # 'spawn' costs ~1s of extra start-up per worker and is the correct
+        # context for a training loop; num_workers == 0 never reaches here.
         import sys
         if sys.platform == 'linux' and num_workers > 0:
-            loader_kwargs['multiprocessing_context'] = 'fork'
+            loader_kwargs['multiprocessing_context'] = 'spawn'
         loader = DataLoader(**loader_kwargs)
     else:
         loader_kwargs = dict(
@@ -1308,9 +1311,11 @@ def _handle_streaming_iterable(
             prefetch_factor=prefetch_factor,
             persistent_workers=persistent_workers,
         )
+        # Issue #44 / #82 Flag 1: same spawn rationale as the shuffle branch
+        # above -- fork workers inherit the parent's torch state.
         import sys
         if sys.platform == 'linux' and num_workers > 0:
-            loader_kwargs['multiprocessing_context'] = 'fork'
+            loader_kwargs['multiprocessing_context'] = 'spawn'
         loader = DataLoader(**loader_kwargs)
     
     return loader, shard_cache_dir

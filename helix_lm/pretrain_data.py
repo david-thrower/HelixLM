@@ -13,6 +13,7 @@ import bisect
 import hashlib
 import json
 import os
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence
@@ -496,4 +497,9 @@ def create_pretrain_indexed_loader(
     if num_workers > 0:
         kwargs["persistent_workers"] = True
         kwargs["prefetch_factor"] = int(prefetch_factor)
+        # Issue #44 / #82 Flag 1: a forked worker inherits the parent's torch
+        # state; with persistent workers that is a deadlock risk. spawn is the
+        # safe Linux context. num_workers == 0 keeps the old single-process path.
+        if sys.platform == "linux":
+            kwargs["multiprocessing_context"] = "spawn"
     return DataLoader(**kwargs)

@@ -121,6 +121,7 @@ class _ECMSAMemoryBase(HeteroNode):
         episodic_rehearsal_history: int = 10,
         episodic_rehearsal_replicas: int = 4,
         episodic_rehearsal_noise_std: float = 0.05,
+        attn_dropout_resample_per_loop: bool = True,
     ):
         super().__init__(d_model)
         if d_model % n_heads != 0:
@@ -162,6 +163,16 @@ class _ECMSAMemoryBase(HeteroNode):
         self.strict_nan_check = bool(strict_nan_check)
         self.use_rope = bool(use_rope)
         self.rope_theta = float(rope_theta)
+
+        # F6: _safe_attention is called once per read loop (compressed_views
+        # views, plus the memory scan); with nn.Dropout each call draws its own
+        # mask. The effective dropout probability is therefore
+        #     1 - (1 - p) ** n_loops   (27.1% at p=0.1 with n_loops=3),
+        # not the p the config specifies. True (default) keeps today's
+        # resample-every-loop behaviour, so default numerics are unchanged;
+        # False draws one mask per forward and reuses it in every loop.
+        self.attn_dropout_resample_per_loop = bool(attn_dropout_resample_per_loop)
+        self._loop_dropout_mask = None
 
         Dc = compressed_dim if compressed_dim is not None else max(1, d_model // 2)
         c_heads = compressed_heads if compressed_heads is not None else max(1, n_heads // 2)
@@ -357,7 +368,28 @@ class _ECMSAMemoryBase(HeteroNode):
         else:
             attn = torch.where(torch.isfinite(attn), attn, torch.zeros_like(attn))
         attn = torch.where(row_has_key, attn, torch.zeros_like(attn))
-        attn = self.attn_dropout(attn)
+        # F6: see attn_dropout_resample_per_loop. Default path below is byte-for-
+        # byte the old behaviour (fresh mask per call, eval = identity).
+        if getattr(self, "attn_dropout_resample_per_loop", True):
+            attn = self.attn_dropout(attn)
+        elif self.training:
+            # One mask per forward, reused by every loop whose shapes match.
+            mask = self._loop_dropout_mask
+            if (
+                mask is None
+                or mask.shape != attn.shape
+                or mask.device != attn.device
+                or mask.dtype != attn.dtype
+            ):
+                p = float(getattr(self.attn_dropout, "p", 0.0))
+                if p <= 0.0:
+                    mask = None
+                else:
+                    keep = 1.0 - p
+                    mask = torch.empty_like(attn).bernoulli_(keep).div_(keep)
+                self._loop_dropout_mask = mask
+            if mask is not None:
+                attn = attn * mask
         return torch.matmul(attn.to(v.dtype), v)
 
     def _check_finite_output(self, out, valid_mask, label):
@@ -680,6 +712,10 @@ class ErrorCorrectingMultiScaleAttnNode(_ECMSAMemoryBase):
     CONTENT_MEMORY_READ = True
 
     def forward(self, x, state=None, cache=None, attention_mask=None, **kwargs) -> Tuple[torch.Tensor, Any]:
+        # F6: the per-forward dropout mask (only used when
+        # attn_dropout_resample_per_loop=False) must not survive into the next
+        # forward, or dropout would be frozen across steps.
+        self._loop_dropout_mask = None
         valid = self._valid_mask(x, attention_mask)
         x = self.norm(x)
 

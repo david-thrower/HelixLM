@@ -65,6 +65,9 @@ class HelixConfig(PretrainedConfig):
         k_proj_dim: int = 32,
         dropout: float = 0.05,
         attn_dropout: float = 0.1,  # Higher dropout specifically for attention nodes
+        # F6: True = resample attention dropout on every read loop (today's
+        # behaviour, effective rate 1-(1-p)**n_loops); False = one mask per forward.
+        attn_dropout_resample_per_loop: bool = True,
 
         # --- Linear Attention ---
         linear_feature_dim: int = 64,
@@ -209,6 +212,7 @@ class HelixConfig(PretrainedConfig):
         self.k_proj_dim = k_proj_dim
         self.dropout = dropout
         self.attn_dropout = attn_dropout
+        self.attn_dropout_resample_per_loop = attn_dropout_resample_per_loop
         self.linear_feature_dim = linear_feature_dim
 
         # --- Error-Correcting Multi-Scale Attention ---

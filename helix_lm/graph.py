@@ -188,6 +188,10 @@ class HelixGraph(nn.Module):
                     "corrector_type": getattr(cfg, "corrector_type", "ffn"),
                     "dropout": cfg.dropout,
                     "attn_dropout": attn_drop,
+                    # F6: explicit switch; default True keeps released checkpoints'
+                    # dropout semantics identical.
+                    "attn_dropout_resample_per_loop": getattr(
+                        cfg, "attn_dropout_resample_per_loop", True),
                     "strict_nan_check": getattr(cfg, "strict_nan_check", False),
                     "sliding_windows": getattr(cfg, "ecmsa_sliding", False),
                     "compressed_stride": (
