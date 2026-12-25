@@ -429,7 +429,6 @@ class Trainer:
                 len(self.train_loader) / self.grad_accum_steps
             )
             total_optimizer_steps = steps_per_epoch * self.cfg.epochs
-            self._warn_if_lr_never_decays("cosine")
             self.scheduler = get_cosine_schedule_with_warmup(
                 self.optimizer,
                 num_warmup_steps=self._scheduler_warmup,
