@@ -66,7 +66,7 @@ def main():
         local_window=32,
         coarse_window=48,
         compressed_windows=16,
-        compressed_views=4,
+        compressed_views=12,
         corrector_dim=128,      # d_model // 2
         # ABLATION: separate FFN block for each of q, k, v after the compressed
         # down-projection. Width follows ffn_expansion (matched-ratio default,
