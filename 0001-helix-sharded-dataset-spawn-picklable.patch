@@ -1,0 +1,23 @@
+diff --git a/helix_lm/dataset.py b/helix_lm/dataset.py
+index 36a289d..37891a4 100644
+--- a/helix_lm/dataset.py
++++ b/helix_lm/dataset.py
+@@ -910,6 +910,18 @@ class HelixShardedDataset(Dataset):
+         self._shard_cache: OrderedDict[int, List] = OrderedDict()
+         self._cache_hits = 0
+         self._cache_misses = 0
++
++    def __getstate__(self):
++        state = self.__dict__.copy()
++        state.pop("_cache_lock", None)
++        state["_shard_cache"] = OrderedDict()
++        state["_cache_hits"] = 0
++        state["_cache_misses"] = 0
++        return state
++
++    def __setstate__(self, state):
++        self.__dict__.update(state)
++        self._cache_lock = threading.RLock()
+     
+     def __len__(self) -> int:
+         return self.total_size
