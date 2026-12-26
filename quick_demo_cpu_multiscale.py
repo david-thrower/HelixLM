@@ -19,7 +19,7 @@ from helix_lm import HelixConfig, HelixForCausalLM, HelixTokenizer, PretrainTrai
 
 EPOCHS = 2
 MAX_SEQ_LEN = 96
-NUM_SAMPLES = 1000
+NUM_SAMPLES = 750
 VAL_SPLIT = 0.1
 
 EXAMPLE_PROMPTS = [
@@ -98,7 +98,7 @@ def main():
     print(f"Parameters: {params['total']:,}")
 
     # Data
-    ds = load_dataset("david-thrower/HelixLM-tiny-5.0Mt-9125pt-715it-20260427")
+    ds = load_dataset("https://huggingface.co/datasets/david-thrower/HelixLM-pretrain-1B-raw-balanced-5M-corrected-structure")
     texts = ds["pretrain_train"]['text'][:NUM_SAMPLES]
 
     random.seed(42)
