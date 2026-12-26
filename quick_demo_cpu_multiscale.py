@@ -98,7 +98,7 @@ def main():
     print(f"Parameters: {params['total']:,}")
 
     # Data
-    ds = load_dataset("https://huggingface.co/datasets/david-thrower/HelixLM-pretrain-1B-raw-balanced-5M-corrected-structure")
+    ds = load_dataset("david-thrower/HelixLM-pretrain-1B-raw-balanced-5M-corrected-structure")
     texts = ds["pretrain_train"]['text'][:NUM_SAMPLES]
 
     random.seed(42)
