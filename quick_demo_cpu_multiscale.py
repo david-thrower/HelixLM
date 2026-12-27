@@ -99,7 +99,7 @@ COARSE_WINDOW = MAX_SEQ_LEN // 2
 # events and a trained write path (verified: 0 grad-None, 0 zero-grad).
 
 ECMSA_FIXED_STRIDE = False
-if MAX_SEQ_LEN >= 256:
+if MAX_SEQ_LEN < 256:
     ECMSA_FIXED_STRIDE = True
 
 # K = number of learned latent memory slots (memory_slots); with fixed stride
