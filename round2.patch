@@ -1,0 +1,1162 @@
+diff --git a/.github/workflows/python-app.yml b/.github/workflows/python-app.yml
+index ae8c8ef..63af75b 100644
+--- a/.github/workflows/python-app.yml
++++ b/.github/workflows/python-app.yml
+@@ -34,9 +34,10 @@ jobs:
+         flake8 . --ignore=C901 --count --select=E9,F63,F7,F82 --show-source --statistics
+         # exit-zero treats all errors as warnings. The GitHub editor is 127 chars wide
+         flake8 . --count --exit-zero --max-complexity=10 --max-line-length=127 --statistics
+-    # - name: Test with pytest
+-    #   run: |
+-    #     pytest
++    - name: ECMSA CPU regression tests
++      timeout-minutes: 15
++      run: |
++        pytest -q test_ecmsa_fixed_stride.py test_episodic_rehearsal.py
+     # Basic Smoke Test
+     - name: Smoke Test
+       run: |
+diff --git a/helix_lm/config.py b/helix_lm/config.py
+index c4f1cb0..fd8263e 100644
+--- a/helix_lm/config.py
++++ b/helix_lm/config.py
+@@ -62,7 +62,6 @@ class HelixConfig(PretrainedConfig):
+         attention_mode: str = "hybrid",  # "linear", "full", "hybrid"
+         hybrid_full_attention_interval: int = 4,
+         n_heads: int = 4,
+-        k_proj_dim: int = 32,
+         dropout: float = 0.05,
+         attn_dropout: float = 0.1,  # Higher dropout specifically for attention nodes
+         # F6: True = resample attention dropout on every read loop (today's
+@@ -82,9 +81,8 @@ class HelixConfig(PretrainedConfig):
+         corrector_dim: Optional[int] = None,
+         consensus_type: str = "cosine",
+         corrector_type: str = "ffn",
+-        strict_nan_check: bool = False,         # Issue 1: raise on corrupt NaN (opt-in)
+-        ecmsa_sliding: bool = False,            # C7: true causal sliding local/coarse windows (opt-in)
+-        ecmsa_fixed_stride: bool = False,       # C7: compressed boundaries every seq_len//K tokens (opt-in)
++        strict_nan_check: bool = True,          # raise on corrupt NaN (default on)
++        ecmsa_fixed_stride: bool = False,       # compressed boundaries every seq_len//K tokens
+         compressed_qkv_ffn: bool = False,        # ABLATION: per-component q/k/v FFNs after the compressed down-proj
+         compressed_ffn_dim: Optional[int] = None,  # hidden width of each; None -> follow ffn_expansion
+         compressed_qkv_ffn_residual: bool = False,  # projection + FFN(projection), identity-initialized
+@@ -121,7 +119,6 @@ class HelixConfig(PretrainedConfig):
+         lateral_p: float = 0.5,
+         vertical_depth: int = 2,
+         vertical_p: float = 0.7,
+-        gate_sinkhorn_iters: int = 5,
+         honor_nodes_per_column: bool = False,   # build exactly nodes_per_column[i] processing nodes
+ 
+         # --- FFN ---
+@@ -137,7 +134,7 @@ class HelixConfig(PretrainedConfig):
+         epochs: int = 100,
+         warmup_steps: int = 100,
+         grad_clip: float = 1.0,
+-        lr_schedule: str = "cosine",     # "cosine" | "wsd" | "constant"
++        lr_schedule: str = "wsd",        # "cosine" | "wsd" | "constant" (WSD default)
+         wsd_decay_frac: float = 0.2,     # fraction of steps spent in the decay phase
+ 
+         # --- Initialization ---
+@@ -209,7 +206,6 @@ class HelixConfig(PretrainedConfig):
+         self.attention_mode = attention_mode
+         self.hybrid_full_attention_interval = hybrid_full_attention_interval
+         self.n_heads = n_heads
+-        self.k_proj_dim = k_proj_dim
+         self.dropout = dropout
+         self.attn_dropout = attn_dropout
+         self.attn_dropout_resample_per_loop = attn_dropout_resample_per_loop
+@@ -225,12 +221,10 @@ class HelixConfig(PretrainedConfig):
+         self.corrector_dim = corrector_dim
+         self.consensus_type = consensus_type
+         self.corrector_type = corrector_type
+-        self.strict_nan_check = strict_nan_check
+-        # C7 (opt-in, default off so released checkpoints keep their behaviour):
+-        # sliding windows + fixed-stride compressed boundaries make ECMSA
+-        # length-invariant and remove the window-start blind spot. Changing
+-        # either flag on a trained checkpoint changes its outputs -> retrain.
+-        self.ecmsa_sliding = bool(ecmsa_sliding)
++        self.strict_nan_check = bool(strict_nan_check)
++        # Fixed-stride compressed boundaries make ECMSA length-invariant and
++        # remove the window-start blind spot. Changing this flag on a trained
++        # checkpoint changes its outputs -> retrain.
+         self.ecmsa_fixed_stride = bool(ecmsa_fixed_stride)
+         self.compressed_qkv_ffn = bool(compressed_qkv_ffn)
+         self.compressed_ffn_dim = compressed_ffn_dim
+@@ -291,7 +285,6 @@ class HelixConfig(PretrainedConfig):
+         self.lateral_p = lateral_p
+         self.vertical_depth = vertical_depth
+         self.vertical_p = vertical_p
+-        self.gate_sinkhorn_iters = gate_sinkhorn_iters
+         self.honor_nodes_per_column = honor_nodes_per_column
+ 
+         # --- FFN ---
+@@ -330,6 +323,10 @@ class HelixConfig(PretrainedConfig):
+         # passed by old configs are dropped here, before PretrainedConfig sees them.
+         for _key in GENERATION_KEYS:
+             kwargs.pop(_key, None)
++        # Removed dead config keys: drop them from legacy config.json files so
++        # they are not re-serialized as unknown attributes.
++        for _key in ("k_proj_dim", "gate_sinkhorn_iters", "ecmsa_sliding"):
++            kwargs.pop(_key, None)
+ 
+         # --- Chat ---
+         self.chat_template = chat_template
+diff --git a/helix_lm/graph.py b/helix_lm/graph.py
+index 0a2a8b8..46da764 100644
+--- a/helix_lm/graph.py
++++ b/helix_lm/graph.py
+@@ -192,8 +192,7 @@ class HelixGraph(nn.Module):
+                     # dropout semantics identical.
+                     "attn_dropout_resample_per_loop": getattr(
+                         cfg, "attn_dropout_resample_per_loop", True),
+-                    "strict_nan_check": getattr(cfg, "strict_nan_check", False),
+-                    "sliding_windows": getattr(cfg, "ecmsa_sliding", False),
++                    "strict_nan_check": getattr(cfg, "strict_nan_check", True),
+                     "compressed_stride": (
+                         max(1, int(cfg.seq_len) // max(1, int(getattr(cfg, "compressed_windows", 8))))
+                         if getattr(cfg, "ecmsa_fixed_stride", False) else None
+@@ -214,7 +213,6 @@ class HelixGraph(nn.Module):
+                         cfg, "episodic_rehearsal_replicas", 4),
+                     "episodic_rehearsal_noise_std": getattr(
+                         cfg, "episodic_rehearsal_noise_std", 0.05),
+-                    # Issue 6: output_ffn_dim intentionally NOT passed.
+                 }))
+             elif use_full_attn:
+                 column.append(("full_attn", {
+diff --git a/helix_lm/model.py b/helix_lm/model.py
+index e14ca08..5505ce1 100644
+--- a/helix_lm/model.py
++++ b/helix_lm/model.py
+@@ -52,7 +52,42 @@ class HelixLMCore(nn.Module):
+         # was never read, and rope.py used a different (interleaved) pairing
+         # than nodes.apply_rotary, so both were removed.
+ 
+-        self.apply(self._init_weights)
++        # Keep node/block custom init: apply the generic init only to the
++        # embedding and (optional) output head. Graph nodes, LTI injection,
++        # ACT and residual-FFN identity init must survive.
++        self.embed.apply(self._init_weights)
++        if self.head is not None:
++            self.head.apply(self._init_weights)
++        self._restore_node_inits()
++
++    def _restore_node_inits(self):
++        """Restore node-level init that self.apply(_init_weights) clobbers (G3).
++
++        _init_weights redraws every nn.Linear weight as normal(0, initializer_range)
++        and zeroes every bias. That overwrites the ECMSA cautious-gate bias
++        (update_gate.bias = -2.0) and the identity (zero) init of the residual
++        q/k/v FFN output projections. Restore only those targeted values under
++        no_grad; do not re-run node _reset_parameters (it would re-randomise the
++        residual FFN last layers and shift the RNG stream).
++        """
++        with torch.no_grad():
++            for module in self.modules():
++                update_gate = getattr(module, "update_gate", None)
++                bias = getattr(update_gate, "bias", None)
++                if bias is not None:
++                    bias.fill_(-2.0)
++                if getattr(module, "compressed_qkv_ffn", False) and getattr(
++                    module, "compressed_qkv_ffn_residual", False
++                ):
++                    for name in ("q_path_ffn", "k_path_ffn", "v_path_ffn"):
++                        ffn = getattr(module, name, None)
++                        if ffn is None:
++                            continue
++                        last = ffn[-1]
++                        if getattr(last, "weight", None) is not None:
++                            last.weight.zero_()
++                        if getattr(last, "bias", None) is not None:
++                            last.bias.zero_()
+ 
+     def _init_weights(self, module):
+         if isinstance(module, nn.Linear):
+diff --git a/helix_lm/nodes.py b/helix_lm/nodes.py
+index 7cc80e0..c7268db 100644
+--- a/helix_lm/nodes.py
++++ b/helix_lm/nodes.py
+@@ -89,8 +89,6 @@ class _ECMSAMemoryBase(HeteroNode):
+     written only afterwards, so no within-block future information can enter.
+     """
+ 
+-    CONTENT_MEMORY_READ = True
+-
+     def __init__(
+         self,
+         d_model: int,
+@@ -106,12 +104,10 @@ class _ECMSAMemoryBase(HeteroNode):
+         corrector_type: str = "ffn",
+         dropout: float = 0.0,
+         attn_dropout: float = 0.0,
+-        strict_nan_check: bool = False,
+-        sliding_windows: bool = False,
++        strict_nan_check: bool = True,
+         compressed_stride: Optional[int] = None,
+         use_rope: bool = False,
+         rope_theta: float = 10000.0,
+-        output_ffn_dim: Optional[int] = None,
+         compressed_qkv_ffn: bool = False,
+         compressed_ffn_dim: Optional[int] = None,
+         compressed_qkv_ffn_residual: bool = False,
+@@ -157,9 +153,6 @@ class _ECMSAMemoryBase(HeteroNode):
+             raise ValueError("episodic_rehearsal_replicas must be at least 1")
+         if self.episodic_rehearsal_noise_std < 0:
+             raise ValueError("episodic_rehearsal_noise_std must be non-negative")
+-        # Accepted for config compatibility. Strategy 1 is always exact-sliding;
+-        # Strategy 2 is always block-causal with a strictly lagged memory.
+-        self.sliding_windows = bool(sliding_windows)
+         self.strict_nan_check = bool(strict_nan_check)
+         self.use_rope = bool(use_rope)
+         self.rope_theta = float(rope_theta)
+@@ -213,6 +206,15 @@ class _ECMSAMemoryBase(HeteroNode):
+         self.update_out = nn.Linear(Dc, Dc)
+         self.update_gate = nn.Linear(2 * Dc, Dc)
+         self.memory_norm = RMSNorm(Dc)
++        self.register_buffer(
++            "slot_embed",
++            torch.randn(self.memory_slots, Dc, generator=torch.Generator().manual_seed(0x5107)) * 0.02,
++            persistent=False,
++        )
++        self.pool_q_norm = RMSNorm(self.compressed_head_dim)
++        self.pool_k_norm = RMSNorm(self.compressed_head_dim)
++        self.update_q_norm = RMSNorm(self.compressed_head_dim)
++        self.update_k_norm = RMSNorm(self.compressed_head_dim)
+ 
+         # V independent content-addressed reads from the same memory bank.
+         self.read_q = nn.ModuleList([nn.Linear(Dc, Dc) for _ in range(self.compressed_views)])
+@@ -257,16 +259,6 @@ class _ECMSAMemoryBase(HeteroNode):
+                 self.q_path_norm = RMSNorm(Dc)
+                 self.k_path_norm = RMSNorm(Dc)
+                 self.v_path_norm = RMSNorm(Dc)
+-        if not self.CONTENT_MEMORY_READ:
+-            # Strategy 2: position-dependent, not token-content-dependent, reads.
+-            self.read_queries = nn.ParameterList([
+-                nn.Parameter(torch.empty(self.memory_block, Dc))
+-                for _ in range(self.compressed_views)
+-            ])
+-            self.memory_fusion_gate = nn.Linear(2 * d_model, 1)
+-            self.memory_fusion_norm = RMSNorm(d_model)
+-            self.block_output_norm = RMSNorm(d_model)
+-
+         self.consensus_type = consensus_type.lower()
+         if self.consensus_type not in {"cosine", "mha"}:
+             raise ValueError(f"Unknown consensus_type: {consensus_type}")
+@@ -274,16 +266,14 @@ class _ECMSAMemoryBase(HeteroNode):
+             self.view_cross_attn = nn.MultiheadAttention(
+                 d_model, n_heads, dropout=attn_dropout, batch_first=True)
+             self.view_consensus_norm = RMSNorm(d_model)
+-            if self.CONTENT_MEMORY_READ:
+-                self.cross_view_attn = nn.MultiheadAttention(
+-                    d_model, n_heads, dropout=attn_dropout, batch_first=True)
+-                self.cross_view_norm = RMSNorm(d_model)
++            self.cross_view_attn = nn.MultiheadAttention(
++                d_model, n_heads, dropout=attn_dropout, batch_first=True)
++            self.cross_view_norm = RMSNorm(d_model)
+         else:
+             self.view_consensus_temp = nn.Parameter(torch.ones(1))
+             self.view_consensus_norm = RMSNorm(d_model)
+-            if self.CONTENT_MEMORY_READ:
+-                self.consensus_temp = nn.Parameter(torch.ones(1))
+-                self.consensus_norm = RMSNorm(d_model)
++            self.consensus_temp = nn.Parameter(torch.ones(1))
++            self.consensus_norm = RMSNorm(d_model)
+ 
+         corrector_hidden = corrector_dim if corrector_dim is not None else max(1, d_model // 2)
+         self.corrector = nn.Sequential(
+@@ -335,13 +325,8 @@ class _ECMSAMemoryBase(HeteroNode):
+                 if module.bias is not None:
+                     nn.init.zeros_(module.bias)
+         nn.init.xavier_uniform_(self.pool_query)
+-        if hasattr(self, "read_queries"):
+-            for query in self.read_queries:
+-                nn.init.xavier_uniform_(query)
+         # Start with cautious writes/injections; the exact-local path remains dominant.
+         nn.init.constant_(self.update_gate.bias, -2.0)
+-        if hasattr(self, "memory_fusion_gate"):
+-            nn.init.constant_(self.memory_fusion_gate.bias, -2.0)
+ 
+     def _valid_mask(self, x, attention_mask):
+         B, T, _ = x.shape
+@@ -468,6 +453,8 @@ class _ECMSAMemoryBase(HeteroNode):
+         q = self.pool_query.view(1, self.memory_slots, self.compressed_heads,
+                                  self.compressed_head_dim).expand(N, -1, -1, -1)
+         q = q.transpose(1, 2).contiguous()
++        k = self.pool_k_norm(k)
++        q = self.pool_q_norm(q)
+         query_valid = block_has[:, None].expand(N, self.memory_slots)
+         out = self._safe_attention(q, k, v, None, valid, query_valid)
+         out = out.transpose(1, 2).reshape(N, self.memory_slots, Dc)
+@@ -485,6 +472,8 @@ class _ECMSAMemoryBase(HeteroNode):
+         k, v = kv.unbind(2)
+         k = k.transpose(1, 2).contiguous()
+         v = v.transpose(1, 2).contiguous()
++        k = self.update_k_norm(k)
++        q = self.update_q_norm(q)
+         key_valid = has[:, None].expand(B, self.memory_slots)
+         delta = self._safe_attention(q, k, v, None, key_valid, next_valid)
+         delta = delta.transpose(1, 2).reshape(B, self.memory_slots, Dc)
+@@ -563,7 +552,7 @@ class _ECMSAMemoryBase(HeteroNode):
+         if not self.episodic_hot_cache:
+             summaries, block_has = self._summarize_blocks(z_blocks, valid_blocks)
+ 
+-        M = z.new_zeros(B, self.memory_slots, Dc)
++        M = self.slot_embed.unsqueeze(0).expand(B, -1, -1).to(device=z.device, dtype=z.dtype).clone()
+         M_valid = torch.zeros(B, self.memory_slots, dtype=torch.bool, device=z.device)
+         history, history_valid = [], []
+         hot, rehearsal = [], []
+@@ -587,6 +576,8 @@ class _ECMSAMemoryBase(HeteroNode):
+                 k, v = kv.unbind(2)
+                 k = k.transpose(1, 2).contiguous()
+                 v = v.transpose(1, 2).contiguous()
++                k = self.update_k_norm(k)
++                q = self.update_q_norm(q)
+                 key_valid = has[:, None].expand(B, self.memory_slots)
+                 delta = self._safe_attention(q, k, v, None, key_valid, next_valid)
+                 delta = delta.transpose(1, 2).reshape(B, self.memory_slots, Dc)
+@@ -629,11 +620,7 @@ class _ECMSAMemoryBase(HeteroNode):
+         H, Dh = self.compressed_heads, self.compressed_head_dim
+         view_outputs = []
+         for view in range(self.compressed_views):
+-            if self.CONTENT_MEMORY_READ:
+-                query_input = z_blocks
+-            else:
+-                query_input = self.read_queries[view].unsqueeze(0).expand(N, W, Dc)
+-            q = self.read_q[view](query_input)
++            q = self.read_q[view](z_blocks)
+             kv = self.read_kv[view](memory)
+             if self.compressed_qkv_ffn:
+                 # Split read_kv's 2*Dc output so k and v each get their own
+@@ -662,7 +649,14 @@ class _ECMSAMemoryBase(HeteroNode):
+ 
+     @staticmethod
+     def _cosine_consensus(stacked, temp, norm):
+-        normalized = F.normalize(stacked, dim=-1, p=2)
++        # Zero-memory blocks produce zero view vectors. F.normalize's default
++        # eps=1e-12 turns those into a ~1e12 backward amplification; mask them.
++        vec_norm = torch.linalg.vector_norm(stacked, dim=-1, keepdim=True)
++        normalized = torch.where(
++            vec_norm > 1e-6,
++            stacked / vec_norm.clamp_min(1e-6),
++            torch.zeros_like(stacked),
++        )
+         similarity = torch.matmul(normalized, normalized.transpose(-2, -1))
+         confidence = similarity.mean(dim=-1)
+         weights = F.softmax(confidence * temp, dim=-1).unsqueeze(-1)
+@@ -709,8 +703,6 @@ class ErrorCorrectingMultiScaleAttnNode(_ECMSAMemoryBase):
+     Complexity for fixed windows, memory slots, views, and model widths: O(T).
+     """
+ 
+-    CONTENT_MEMORY_READ = True
+-
+     def forward(self, x, state=None, cache=None, attention_mask=None, **kwargs) -> Tuple[torch.Tensor, Any]:
+         # F6: the per-forward dropout mask (only used when
+         # attn_dropout_resample_per_loop=False) must not survive into the next
+diff --git a/helix_lm/recurrent.py b/helix_lm/recurrent.py
+index 4fe4436..29f9982 100644
+--- a/helix_lm/recurrent.py
++++ b/helix_lm/recurrent.py
+@@ -82,7 +82,6 @@ class HelixRecurrentBlock(nn.Module):
+         h_out = torch.zeros_like(h)
+         cum_p = torch.zeros(B, T, device=device)
+         halted = torch.zeros(B, T, device=device, dtype=torch.bool)
+-        node_states = {}
+ 
+         for t in range(self.cfg.n_loops):
+             h_loop = loop_index_embedding(h, t, self.loop_dim)
+@@ -90,7 +89,7 @@ class HelixRecurrentBlock(nn.Module):
+             # Fresh node state every loop: a stateful node (Titans memory, SSM,
+             # Mamba-2) ends a loop holding a summary of the WHOLE sequence; seeding
+             # the next loop with it let position 0 see future tokens.
+-            trans_out, node_states = self.graph(combined, states={}, attention_mask=attention_mask, cca_step=cca_step)
++            trans_out, _ = self.graph(combined, states={}, attention_mask=attention_mask, cca_step=cca_step)
+             h = self.injection(h, e, trans_out)
+             p = self.act(h)
+ 
+diff --git a/helix_lm/trainer.py b/helix_lm/trainer.py
+index 8c4942c..f79b5bb 100644
+--- a/helix_lm/trainer.py
++++ b/helix_lm/trainer.py
+@@ -51,8 +51,7 @@ def get_wsd_schedule_with_warmup(
+     floor = float(min_lr_ratio)
+     if floor >= 1.0:
+         raise ValueError(
+-            f"WSD with min_lr_ratio={floor} never decays; pass min_lr_ratio < 1 "
+-            "(PretrainTrainer's default min_lr_ratio is 1.0)")
++            f"WSD with min_lr_ratio={floor} never decays; pass min_lr_ratio < 1")
+     num_warmup_steps = max(1, int(num_warmup_steps))
+     num_training_steps = max(num_warmup_steps + 1, int(num_training_steps))
+     decay_steps = max(1, int(round(num_training_steps * float(decay_frac))))
+@@ -363,7 +362,7 @@ class Trainer:
+         # already passed optimizer steps (the released IT config: 172 -> 43).
+         self._scheduler_warmup = max(1, cfg.warmup_steps)
+         self._scheduler_cycles = 0.5
+-        self._scheduler_min_lr = 0.1
++        self._scheduler_min_lr = float(getattr(cfg, "min_lr_ratio", 0.1))
+         self.scheduler = None
+ 
+         self.global_step = 0
+@@ -428,14 +427,33 @@ class Trainer:
+             steps_per_epoch = math.ceil(
+                 len(self.train_loader) / self.grad_accum_steps
+             )
+-            total_optimizer_steps = steps_per_epoch * self.cfg.epochs
+-            self.scheduler = get_cosine_schedule_with_warmup(
+-                self.optimizer,
+-                num_warmup_steps=self._scheduler_warmup,
+-                num_training_steps=total_optimizer_steps,
+-                num_cycles=self._scheduler_cycles,
+-                min_lr_ratio=self._scheduler_min_lr,
+-            )
++            total_epochs = getattr(self, "_num_epochs", None) or self.cfg.epochs
++            total_optimizer_steps = steps_per_epoch * total_epochs
++            schedule = getattr(self.cfg, "lr_schedule", "wsd")
++            if schedule == "wsd":
++                self.scheduler = get_wsd_schedule_with_warmup(
++                    self.optimizer,
++                    num_warmup_steps=self._scheduler_warmup,
++                    num_training_steps=total_optimizer_steps,
++                    decay_frac=getattr(self.cfg, "wsd_decay_frac", 0.2),
++                    min_lr_ratio=self._scheduler_min_lr,
++                )
++            elif schedule == "constant":
++                self.scheduler = get_cosine_schedule_with_warmup(
++                    self.optimizer,
++                    num_warmup_steps=self._scheduler_warmup,
++                    num_training_steps=total_optimizer_steps,
++                    num_cycles=self._scheduler_cycles,
++                    min_lr_ratio=1.0,
++                )
++            else:
++                self.scheduler = get_cosine_schedule_with_warmup(
++                    self.optimizer,
++                    num_warmup_steps=self._scheduler_warmup,
++                    num_training_steps=total_optimizer_steps,
++                    num_cycles=self._scheduler_cycles,
++                    min_lr_ratio=self._scheduler_min_lr,
++                )
+ 
+         pbar = tqdm(
+             self.train_loader,
+@@ -667,6 +685,7 @@ class Trainer:
+     ) -> Dict[str, Any]:
+         """Train for specified number of epochs."""
+         epochs = num_epochs or self.cfg.epochs
++        self._num_epochs = epochs
+         effective_batch = self.cfg.batch_size * self.grad_accum_steps
+ 
+         if self.verbose:
+@@ -770,8 +789,10 @@ class PretrainTrainer(Trainer):
+ 
+     Args:
+         total_optimizer_steps: Optional known number of total optimizer steps.
+-            If None, a constant LR after warmup is used (min_lr_ratio=1.0).
+-        min_lr_ratio: Minimum learning rate ratio for cosine decay (only used if total_optimizer_steps is not None).
++            WSD requires a horizon; if None, it is derived when the batch count is
++            known (indexed store / count_first), otherwise WSD raises.
++        min_lr_ratio: Minimum learning rate ratio for the decay phase. Defaults to
++            cfg.min_lr_ratio if set, else 0.1 (WSD default schedule needs < 1.0).
+         buffer_size: Size of shuffle buffer for continuous window dataset.
+         count_first: If True, perform a deterministic counting pass before the first
+             training epoch to obtain the total number of batches. This enables an exact
+@@ -866,7 +887,7 @@ class PretrainTrainer(Trainer):
+         num_workers=0,
+         total_optimizer_steps=None,
+         max_optimizer_steps=None,
+-        min_lr_ratio=1.0,
++        min_lr_ratio=None,
+         checkpoint_every_steps=None,
+         checkpoint_slots: int = 2,
+         step_callback: Optional[Callable[[Dict[str, float]], None]] = None,
+@@ -1189,13 +1210,11 @@ class PretrainTrainer(Trainer):
+         if self.validation_batches is not None and self.validation_batches <= 0:
+             raise ValueError("validation_batches must be positive")
+         self.evaluation_callback = evaluation_callback
+-        # F7: PretrainTrainer's constructor default min_lr_ratio=1.0 means "no
+-        # decay". An explicit cfg.min_lr_ratio wins over that default (the default
+-        # value itself is unchanged), so a config can ask for decay at all.
+-        _cfg_min_lr_ratio = getattr(cfg, "min_lr_ratio", None)
+-        if _cfg_min_lr_ratio is not None and float(min_lr_ratio) == 1.0:
+-            min_lr_ratio = float(_cfg_min_lr_ratio)
+-        self._scheduler_min_lr = min_lr_ratio if total_optimizer_steps is not None else 1.0
++        # WSD is the default schedule and needs min_lr_ratio < 1. Resolve the
++        # decay floor: explicit argument > cfg.min_lr_ratio > 0.1.
++        if min_lr_ratio is None:
++            min_lr_ratio = float(getattr(cfg, "min_lr_ratio", 0.1))
++        self._scheduler_min_lr = float(min_lr_ratio)
+         self._lr_decay_warned = False
+ 
+         self.count_first = count_first
+@@ -1430,8 +1449,7 @@ class PretrainTrainer(Trainer):
+         warnings.warn(
+             f"lr_schedule={schedule!r} with min_lr_ratio="
+             f"{float(self._scheduler_min_lr)} never decays: the LR is constant after "
+-            "warmup. Pass min_lr_ratio < 1 (or cfg.min_lr_ratio) for a real decay; "
+-            "PretrainTrainer's constructor default is 1.0.",
++            "warmup. Pass min_lr_ratio < 1 (or cfg.min_lr_ratio) for a real decay.",
+             stacklevel=2,
+         )
+ 
+@@ -1445,7 +1463,7 @@ class PretrainTrainer(Trainer):
+             "warmup_steps": int(self._scheduler_warmup),
+             "cycles": float(self._scheduler_cycles),
+             "min_lr_ratio": float(self._scheduler_min_lr),
+-            "lr_schedule": str(getattr(self.cfg, "lr_schedule", "cosine")),
++            "lr_schedule": str(getattr(self.cfg, "lr_schedule", "wsd")),
+             "wsd_decay_frac": float(getattr(self.cfg, "wsd_decay_frac", 0.2)),
+         }
+ 
+@@ -1582,17 +1600,27 @@ class PretrainTrainer(Trainer):
+ 
+         # Initialize scheduler without relying on len
+         if self.scheduler is None:
+-            total_steps = self.total_optimizer_steps if self.total_optimizer_steps is not None else 10**9
+-            schedule = getattr(self.cfg, "lr_schedule", "cosine")
++            total_steps = self.total_optimizer_steps
++            if total_steps is None and self._known_train_batches is not None:
++                total_epochs = getattr(self, "_num_epochs", None) or self.cfg.epochs
++                total_steps = (
++                    math.ceil(self._known_train_batches / self.grad_accum_steps)
++                    * int(total_epochs)
++                )
++            if total_steps is None:
++                total_steps = 10**9
++            schedule = getattr(self.cfg, "lr_schedule", "wsd")
+             self._warn_if_lr_never_decays(schedule)
+             if schedule == "wsd":
+                 # WSD needs a real horizon: with total_steps=None (1e9) it would
+                 # sit at peak LR forever, which is the failure it exists to fix.
+-                if self.total_optimizer_steps is None:
+-                    raise ValueError("lr_schedule='wsd' requires total_optimizer_steps")
++                if total_steps >= 10**9:
++                    raise ValueError(
++                        "lr_schedule='wsd' requires total_optimizer_steps (or a "
++                        "known batch count via train_store_dir/count_first)")
+                 if float(self._scheduler_min_lr) >= 1.0:
+                     raise ValueError(
+-                        "lr_schedule='wsd' needs min_lr_ratio < 1; PretrainTrainer's "
++                        "lr_schedule='wsd' needs min_lr_ratio < 1; "
+                         f"min_lr_ratio is {self._scheduler_min_lr}, which never decays")
+                 self.scheduler = get_wsd_schedule_with_warmup(
+                     self.optimizer,
+@@ -1975,6 +2003,7 @@ class PretrainTrainer(Trainer):
+         Override train to avoid using boolean context on self.val_loader.
+         """
+         epochs = num_epochs or self.cfg.epochs
++        self._num_epochs = epochs
+         start_epoch = self._start_train_epoch if self._indexed_train else 1
+         if start_epoch > epochs:
+             return self.history
+diff --git a/quick_demo_cpu_multiscale.py b/quick_demo_cpu_multiscale.py
+index 6df3d79..182d722 100644
+--- a/quick_demo_cpu_multiscale.py
++++ b/quick_demo_cpu_multiscale.py
+@@ -4,65 +4,39 @@ Minimal CPU demo for ErrorCorrectingMultiScaleAttnNode (ECMSA).
+ Tests multi-scale windowed attention on a small model.
+ Uses PretrainTrainer for continuous token windows (no padding, no document-aware chunking).
+ 
+-Defaults below were chosen from the e7f85c1 factorial sweep under the H1
+-fix (ecmsa_fixed_stride=True, J=16, seq_len 96/128/256, 300-sample subset of
+-david-thrower/HelixLM-pretrain-1B-raw-balanced-5M-corrected-structure, 2
+-epochs, cpu-basic; H7 grad gate: 28 write params, 0 grad-None, 0 zero-grad):
+-  * lr=5e-4 beat 1e-3 (val 7.019) and 2e-3 (val ~7.06-7.18) by 0.20-0.36 nats.
+-  * K, V, H, R, P and sigma main effects are all <= 0.01 nats (16-run spread
+-    6.834-6.880): none of them moves val loss at this scale.
+-  * V is the dominant wall-clock cost: V=4 matched V=12 in val loss (delta
+-    -0.0075 nats for V=12) while running ~1.7x faster (e.g. 702 vs 373 tok/s),
+-    so the default scales with N_HEADS instead of 12.
+-  * P=1 matched P=4 (delta +0.005 nats) and is ~20-30% faster per consolidation.
+-  * H=2 is kept (equal quality, fewer consolidation events than H=1) and is
+-    legal at J=16; H1 requires H <= J - 2 for the write path to train.
+-  * R=10 (rehearse the last 11 overflow records) is kept: delta -0.0035 nats
+-    and bounded cost; set R=0 for ~25% more speed on CPU.
+-  * sigma=0.05 costs nothing at runtime (delta +0.009 nats vs 0, noise).
+-  * tiny-stories 1000-sample, 25-epoch demo under the fix: new defaults
+-    (K16 V4 H2 R10 P1 s0.05) reached final val PPL 246 at 441 tok/s in 63 min;
+-    the old defaults (K16 V12 H1 R10 P4) reached 221 at 240 tok/s in 107 min.
+-    Both write fluent English; the new defaults are ~1.8x faster at equal
+-    quality (the 0.11-nat PPL gap is within noise on 200 val texts, both
+-    heavily overfit: train PPL ~4.6).
++NOTE: the sweep numbers cited in earlier revisions of this script were measured
++before the H1/G3/WSD fixes (clobbered node init, constant-LR cosine, and
++fixed-stride/derived-J bugs). They are historical and unverified; re-measure
++after this fix set before locking defaults.
+ 
+ Parameter rules baked into the derived values below:
+   - N_HEADS must divide D_MODEL (asserted).
+-  - COMPRESSED_DIM must be divisible by COMPRESSED_HEADS, otherwise the node
+-    silently falls back to compressed_heads=1 (asserted).
+-  - H1/H7: 1 <= EPISODIC_HOT_BLOCKS <= NUM_BLOCKS - 2. The last block's
+-    latent write is never read, so H > J - 2 leaves the write path with
+-    grad is None (28 params at seq 96, H=2, fixed_stride=False). Asserted,
+-    plus an H7 forward+backward grad gate before training.
+-  - No divisibility rule between K and V (nor K*V vs seq_len): K is the slot
+-    count, V is the read-view count.
+-  - local_window / coarse_window do not have to divide seq_len (right-padding
+-    is masked) but non-divisible windows waste compute.
+-  - H1 (write-path connectivity): with ecmsa_fixed_stride=False at seq_len=96
+-    (J=3), H=2 leaves only the final-block overflow, whose latent write is
+-    never read -> all 28 memory-write params get grad is None. This script
+-    therefore sets ecmsa_fixed_stride=True (memory block W=6, J=16 at seq 96),
+-    asserts H <= J - 2, and runs an H7 forward+backward grad gate before
+-    training.
++  - COMPRESSED_DIM must be divisible by COMPRESSED_HEADS (asserted).
++  - Fixed stride is enabled for MAX_SEQ_LEN <= 512 (certain fix for the H1
++    dead-write path; at seq 512 both stride modes give the same W=32/J=16).
++    Above 512 it is a design choice and needs an A/B with a long-context probe.
++  - W (memory block) is read back from the built node (node.memory_block),
++    J = ceil(seq_len / W); assert 1 <= H <= J - 2 and J - H - 1 >= 2
++    (first write sees M=0, so update_q.weight needs a second read-later write).
++  - No divisibility rule between K and V: K is the slot count, V the read-view count.
++  - local_window / coarse_window need not divide seq_len (padding is masked).
++  - The H7 forward+backward gate uses real text, strict_nan_check=True,
++    isfinite gradients, and a relative floor against the global grad norm.
+ """
+ import random
+-import os
+-import sys
+ from math import ceil
+ 
+ from datasets import load_dataset
+ import torch
+ 
+-sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
+-
+ from helix_lm import HelixConfig, HelixForCausalLM, HelixTokenizer, PretrainTrainer
++from helix_lm.nodes import ErrorCorrectingMultiScaleAttnNode
+ 
+ 
+ # ---------------------------------------------------------------------------
+ # Key scaling constants: set these at the top, everything else derives.
+ # ---------------------------------------------------------------------------
+-MAX_SEQ_LEN = 96          # 96 / 128 / 256 verified; any multiple of LOCAL_WINDOW
++MAX_SEQ_LEN = 96          # 96 / 128 / 256 / 512 verified; any multiple of LOCAL_WINDOW
+ D_MODEL = 256             # small_v2 width
+ N_HEADS = D_MODEL // 64   # 4 at D_MODEL=256; must divide D_MODEL
+ 
+@@ -72,6 +46,8 @@ VAL_SPLIT = 0.1
+ BATCH_SIZE = 8
+ LR = 5e-4
+ WARMUP_STEPS = 30
++MIN_LR_RATIO = 0.1        # WSD decay floor (must be < 1.0)
++TOKENIZER_NAME = "HuggingFaceTB/SmolLM2-135M"
+ 
+ EXAMPLE_PROMPTS = [
+     "The next day, something unexpected",
+@@ -83,70 +59,89 @@ GENERATED_EXAMPLE_LENGTH = 50
+ # ---------------------------------------------------------------------------
+ # Derived architecture / ECMSA constants
+ # ---------------------------------------------------------------------------
+-# LOCAL_WINDOW is the sliding local-attention window and, when
+-# ecmsa_fixed_stride=False, also the memory block size. COARSE_WINDOW is the
+-# coarse sliding window (half the sequence: 48 at 96 matching the original
+-# script, 64 at 128, 128 at 256 - clean divisor for all three).
+ LOCAL_WINDOW = 32
+ COARSE_WINDOW = MAX_SEQ_LEN // 2
+ 
+-# H1 fix: ecmsa_fixed_stride=True makes the memory block
++# H1 fix: fixed stride makes the memory block
+ # W = max(1, MAX_SEQ_LEN // COMPRESSED_WINDOWS) tokens, so J = ceil(MAX_SEQ_LEN / W)
+ # (= K when MAX_SEQ_LEN is divisible by K) instead of MAX_SEQ_LEN / LOCAL_WINDOW.
+-# At seq 96 with fixed_stride=False, J=3 and H=2 leaves only the final-block
+-# overflow; that latent write is never read, so all 28 memory-write params get
+-# grad is None (H1). With fixed stride and K=16: W=6, J=16 -> 14 consolidation
+-# events and a trained write path (verified: 0 grad-None, 0 zero-grad).
+-
+-ECMSA_FIXED_STRIDE = False
+-if MAX_SEQ_LEN < 256:
+-    ECMSA_FIXED_STRIDE = True
++# Certain for seq <= 512; above 512 A/B before deciding.
++ECMSA_FIXED_STRIDE = MAX_SEQ_LEN <= 512
+ 
+ # K = number of learned latent memory slots (memory_slots); with fixed stride
+ # it also sets the memory block W = max(1, MAX_SEQ_LEN // K) and block count
+-# J = ceil(MAX_SEQ_LEN / W) (= K when MAX_SEQ_LEN is divisible by K). No
+-# divisibility relation with V. Keep K fixed at 16 - do NOT scale K with
+-# MAX_SEQ_LEN: per-forward consolidation cost ~ (J - H) * (R + 1) * P * K * W
+-# and K * W = seq_len, so total cost ~ K * seq_len * (R+1) * P. Fixing K keeps
+-# it linear in seq_len (block W grows instead: 6/8/16 tokens at seq 96/128/256,
+-# 128 at seq 2048). K=8 (J=8, W=12 at seq 96) measured ~30% faster on CPU with
+-# equal val loss (delta 0.0015 nats) - an easy speed knob.
++# J = ceil(MAX_SEQ_LEN / W). No divisibility relation with V.
+ COMPRESSED_WINDOWS = 16
+-MEMORY_BLOCK = max(1, MAX_SEQ_LEN // COMPRESSED_WINDOWS)
+-NUM_BLOCKS = ceil(MAX_SEQ_LEN / MEMORY_BLOCK)  # J = 16 at seq 96/128/256 (K=16)
++MEMORY_BLOCK = (
++    max(1, MAX_SEQ_LEN // COMPRESSED_WINDOWS) if ECMSA_FIXED_STRIDE else LOCAL_WINDOW
++)
++NUM_BLOCKS = ceil(MAX_SEQ_LEN / MEMORY_BLOCK)
+ 
+-# Compressed pathway widths (the node derives the same values when None;
+-# set explicitly so the divisibility rules are visible).
++# Compressed pathway widths.
+ COMPRESSED_DIM = D_MODEL // 2                     # Dc = 128
+-COMPRESSED_HEADS = max(1, N_HEADS // 2)           # 2; Dc must be divisible by
+-                                                  # this (else silent fallback
+-                                                  # to compressed_heads = 1)
++COMPRESSED_HEADS = max(1, N_HEADS // 2)           # 2; Dc must be divisible by this
+ CORRECTOR_DIM = D_MODEL // 2                      # 128
+ COMPRESSED_FFN_DIM = int(round(2.0 * COMPRESSED_DIM))  # ffn_expansion * Dc = 256
+ 
+ # --- Episodic hot-cache / rehearsal knobs -----------------------------------
+-# Rule (H1): 1 <= EPISODIC_HOT_BLOCKS <= NUM_BLOCKS - 2. The last block's
+-# latent write is never read, so H <= J - 2 is needed for at least one
+-# non-final overflow event to train the write path. At J=16, H=2 leaves 14
+-# consolidation events per forward.
+-EPISODIC_HOT_BLOCKS = min(2, NUM_BLOCKS - 2)
++# Rule: 1 <= H <= J - 2 and J - H - 1 >= 2 (the first write has M=0, so
++# update_q.weight needs a second read-later write to receive gradient).
++EPISODIC_HOT_BLOCKS = min(2, NUM_BLOCKS - 3)
+ 
+ # V = number of independent read views from the same memory bank. Dominant
+ # wall-clock cost (V sequential read loops); no divisibility relation to K.
+-# V=4 matched V=12 in val loss and ran ~1.5x faster; scale with head count.
+ COMPRESSED_VIEWS = max(4, N_HEADS)
+ 
+ # Rehearsal history: only the last (R+1) overflow records are rehearsed per
+-# event; capped at 10 so long sequences stay bounded. With J=16, H=2:
+-# min(10, 16 - 2 - 1) = 10.
+-EPISODIC_REHEARSAL_HISTORY = min(10, max(0, NUM_BLOCKS - EPISODIC_HOT_BLOCKS - 1))
++# event; capped at 10 so long sequences stay bounded.
++EPISODIC_REHEARSAL_HISTORY = min(
++    10, max(0, NUM_BLOCKS - EPISODIC_HOT_BLOCKS - 1)
++)
+ 
+-# Replicas: P=1 is the default (noise is still applied via sigma, resolved mode
+-# "noisy_single"); set P>1 for "noisy_replicas" (P times the rehearsal cost).
++# P=1 is the default (noise is still applied via sigma, resolved mode
++# "noisy_single"); set P>1 for "noisy_replicas".
+ EPISODIC_REHEARSAL_REPLICAS = 1
+ EPISODIC_REHEARSAL_NOISE_STD = 0.05
+ 
+ 
++def count_windows(texts, tokenizer, seq_len):
++    """Count full seq_len windows exactly as ContinuousWindowDataset yields them.
++
++    Mirrors ContinuousWindowDataset._token_stream: strip, skip empty texts,
++    append eos_token_id when present, then drop the incomplete tail.
++    """
++    eos_token_id = getattr(tokenizer, "eos_token_id", None)
++    total_tokens = 0
++    for text in texts:
++        stripped = text.strip()
++        if not stripped:
++            continue
++        total_tokens += len(tokenizer.encode(stripped, add_special_tokens=False))
++        if eos_token_id is not None:
++            total_tokens += 1
++    return total_tokens // seq_len
++
++
++def make_gate_batch(texts, tokenizer, seq_len, batch_size=2):
++    """Build a real-text gate batch (right-padded, padded labels = -100)."""
++    ids_list = []
++    for text in texts[:batch_size]:
++        ids = tokenizer.encode(text.strip(), add_special_tokens=False)[:seq_len]
++        if len(ids) < 2:
++            ids = ids + [tokenizer.eos_token_id] * (2 - len(ids))
++        ids_list.append(ids)
++    x = torch.full((len(ids_list), seq_len), tokenizer.pad_token_id, dtype=torch.long)
++    mask = torch.zeros((len(ids_list), seq_len), dtype=torch.long)
++    labels = torch.full((len(ids_list), seq_len), -100, dtype=torch.long)
++    for i, ids in enumerate(ids_list):
++        n = len(ids)
++        ids_t = torch.tensor(ids, dtype=torch.long)
++        x[i, :n] = ids_t
++        mask[i, :n] = 1
++        labels[i, :n] = ids_t
++    return x, mask, labels
++
++
+ def main():
+     random.seed(42)
+     torch.manual_seed(42)
+@@ -158,18 +153,20 @@ def main():
+         "(the node otherwise silently falls back to 1 compressed head)")
+     assert 1 <= EPISODIC_HOT_BLOCKS <= NUM_BLOCKS - 2, (
+         f"episodic_hot_blocks={EPISODIC_HOT_BLOCKS} must satisfy "
+-        f"1 <= H <= J - 2 = {NUM_BLOCKS - 2}; the last block's latent write "
+-        "is never read, so H > J - 2 leaves the write path untrained (H1)")
++        f"1 <= H <= J - 2 = {NUM_BLOCKS - 2}")
++    assert NUM_BLOCKS - EPISODIC_HOT_BLOCKS - 1 >= 2, (
++        f"J - H - 1 = {NUM_BLOCKS - EPISODIC_HOT_BLOCKS - 1} must be >= 2 so "
++        "update_q.weight receives gradient from a non-first read-later write")
+     assert EPISODIC_REHEARSAL_HISTORY >= 0 and EPISODIC_REHEARSAL_REPLICAS >= 1
+ 
+-    tokenizer = HelixTokenizer("HuggingFaceTB/SmolLM2-135M")
++    tokenizer = HelixTokenizer(TOKENIZER_NAME)
+     vocab_size = len(tokenizer)
+     print(f"Vocab size: {vocab_size}")
+ 
+     cfg = HelixConfig.small_v2(
+         vocab_size=vocab_size,
+         seq_len=MAX_SEQ_LEN,
+-        tokenizer_name="gpt2",
++        tokenizer_name=TOKENIZER_NAME,
+         d_model=D_MODEL,
+         n_heads=N_HEADS,
+         batch_size=BATCH_SIZE,
+@@ -180,6 +177,8 @@ def main():
+         coarse_window=COARSE_WINDOW,
+         compressed_windows=COMPRESSED_WINDOWS,
+         compressed_views=COMPRESSED_VIEWS,
++        compressed_dim=COMPRESSED_DIM,
++        compressed_heads=COMPRESSED_HEADS,
+         corrector_dim=CORRECTOR_DIM,
+         # ABLATION: separate FFN block for each of q, k, v after the compressed
+         # down-projection. Width follows ffn_expansion (matched-ratio default,
+@@ -192,20 +191,22 @@ def main():
+         # (hot-addressable). Older blocks overflow into latent memory and are
+         # consolidated with up to EPISODIC_REHEARSAL_HISTORY previous overflow
+         # records, EPISODIC_REHEARSAL_REPLICAS deterministic replicas per record
+-        # and fixed-noise std EPISODIC_REHEARSAL_NOISE_STD. Latent writes remain
+-        # within-forward state updates; no semantic weights are updated.
++        # and fixed-noise std EPISODIC_REHEARSAL_NOISE_STD.
+         episodic_hot_cache=True,
+         episodic_hot_blocks=EPISODIC_HOT_BLOCKS,
+         episodic_rehearsal_history=EPISODIC_REHEARSAL_HISTORY,
+         episodic_rehearsal_replicas=EPISODIC_REHEARSAL_REPLICAS,
+         episodic_rehearsal_noise_std=EPISODIC_REHEARSAL_NOISE_STD,
+         ecmsa_fixed_stride=ECMSA_FIXED_STRIDE,
++        strict_nan_check=True,
+         consensus_type="cosine",
+         corrector_type="ffn",
+         dropout=0.0,
+         attn_dropout=0.0,
+         warmup_steps=WARMUP_STEPS,
+-        lr=LR
++        lr=LR,
++        lr_schedule="wsd",
++        wsd_decay_frac=0.2,
+     )
+ 
+     cfg.pad_token_id = tokenizer.pad_token_id
+@@ -213,8 +214,40 @@ def main():
+     cfg.bos_token_id = tokenizer.bos_token_id
+ 
+     assert cfg.compressed_qkv_ffn_mode == "residual_prenorm"
+-    assert cfg.compressed_episodic_mode in ("noisy_replicas", "noisy_single"), (
+-        cfg.compressed_episodic_mode)
++    assert cfg.compressed_episodic_mode == "noisy_single", cfg.compressed_episodic_mode
++    assert cfg.strict_nan_check is True
++    assert cfg.lr_schedule == "wsd"
++
++    model = HelixForCausalLM(cfg)
++
++    # ---- Read W/J from the built node and assert the intended init (G3) ----
++    ecmsa_nodes = [
++        m for m in model.modules()
++        if isinstance(m, ErrorCorrectingMultiScaleAttnNode)
++    ]
++    assert ecmsa_nodes, "no ECMSA node found in the built model"
++    node_W = int(ecmsa_nodes[0].memory_block)
++    for node in ecmsa_nodes:
++        assert int(node.memory_block) == node_W
++        assert torch.allclose(
++            node.update_gate.bias.detach(),
++            torch.full_like(node.update_gate.bias, -2.0),
++            atol=1e-6,
++        ), "G3: update_gate.bias was clobbered by _init_weights"
++        if getattr(node, "compressed_qkv_ffn", False) and getattr(
++            node, "compressed_qkv_ffn_residual", False
++        ):
++            for name in ("q_path_ffn", "k_path_ffn", "v_path_ffn"):
++                last = getattr(node, name)[-1]
++                assert last.weight.detach().abs().max().item() == 0.0, (
++                    f"G3: {name} last weight not identity-initialized")
++                if last.bias is not None:
++                    assert last.bias.detach().abs().max().item() == 0.0, (
++                        f"G3: {name} last bias not identity-initialized")
++    assert node_W == MEMORY_BLOCK, (node_W, MEMORY_BLOCK)
++    J = ceil(MAX_SEQ_LEN / node_W)
++    assert J == NUM_BLOCKS, (J, NUM_BLOCKS)
++    assert J - EPISODIC_HOT_BLOCKS - 1 >= 2
+     print(f"Compressed Q/K/V FFN mode: {cfg.compressed_qkv_ffn_mode}")
+     print(
+         "Episodic overflow mode: "
+@@ -226,39 +259,70 @@ def main():
+     )
+     print(
+         f"Derived: seq_len={MAX_SEQ_LEN}, fixed_stride={ECMSA_FIXED_STRIDE}, "
+-        f"memory_block={MEMORY_BLOCK}, blocks={NUM_BLOCKS}, "
++        f"memory_block={node_W} (node), blocks={J}, "
+         f"windows={COMPRESSED_WINDOWS}, views={COMPRESSED_VIEWS}, "
+-        f"read_keys={COMPRESSED_WINDOWS + EPISODIC_HOT_BLOCKS * MEMORY_BLOCK}, "
+-        f"consolidations/forward={max(0, NUM_BLOCKS - EPISODIC_HOT_BLOCKS)}"
++        f"read_keys={COMPRESSED_WINDOWS + EPISODIC_HOT_BLOCKS * node_W}, "
++        f"consolidations/forward={max(0, J - EPISODIC_HOT_BLOCKS)}"
+     )
+ 
+-    model = HelixForCausalLM(cfg)
++    # Data
++    ds = load_dataset("david-thrower/HelixLM-pretrain-1B-raw-balanced-5M-corrected-structure")
++    texts = ds["pretrain_train"]['text'][:NUM_SAMPLES]
++
++    random.seed(42)
++    random.shuffle(texts)
++
++    split_idx = ceil(NUM_SAMPLES * (1 - VAL_SPLIT))
++    train_texts = texts[:split_idx]
++    val_texts = texts[split_idx:]
+ 
+-    # H7 smoke gate: one forward+backward must give every latent-memory write
+-    # parameter a non-None, non-zero gradient. Catches H1 (last-block write
+-    # never read -> 28 grad-None params) before any training happens.
++    # H7 smoke gate: one forward+backward on real text must give every
++    # latent-memory write parameter a finite, non-negligible gradient.
+     gate_names = (
+         "pool_query", "pool_kv", "pool_out", "update_q", "update_kv",
+         "update_out", "update_gate", "memory_norm",
+     )
++    def _is_write_param(name):
++        parts = name.split(".")
++        return parts[-1] in gate_names or (len(parts) >= 2 and parts[-2] in gate_names)
+     gate_params = [(n, q) for n, q in model.named_parameters()
+-                   if any(t in n for t in gate_names)]
++                   if _is_write_param(n)]
++    for node in ecmsa_nodes:
++        node.strict_nan_check = True
++    gate_x, gate_mask, gate_labels = make_gate_batch(
++        train_texts, tokenizer, MAX_SEQ_LEN, batch_size=2)
+     model.train()
+-    gate_x = torch.randint(0, vocab_size, (2, MAX_SEQ_LEN))
+-    gate_out = model(input_ids=gate_x, labels=gate_x)
++    gate_out = model(input_ids=gate_x, labels=gate_labels, attention_mask=gate_mask)
+     gate_out.loss.backward()
+-    gate_none = [n for n, q in gate_params if q.grad is None]
+-    gate_zero = [n for n, q in gate_params
+-                 if q.grad is not None and q.grad.abs().sum() == 0]
+-    assert gate_params and not gate_none and not gate_zero, (
++
++    total_grad_norm = torch.sqrt(sum(
++        (p.grad.detach().float().norm() ** 2
++         for p in model.parameters() if p.grad is not None),
++        torch.zeros((), dtype=torch.float32),
++    )).item()
++    gate_none, gate_nonfinite, gate_weak = [], [], []
++    for name, p in gate_params:
++        if p.grad is None:
++            gate_none.append(name)
++            continue
++        g = p.grad.detach()
++        if not torch.isfinite(g).all():
++            gate_nonfinite.append(name)
++            continue
++        rel = g.float().norm().item() / max(total_grad_norm, 1e-30)
++        if rel <= 1e-8:
++            gate_weak.append((name, rel))
++    assert gate_params and not gate_none and not gate_nonfinite and not gate_weak, (
+         f"H7 grad gate failed: write_params={len(gate_params)} "
+-        f"grad_None={len(gate_none)} grad_zero={len(gate_zero)} "
+-        f"sample={(gate_none + gate_zero)[:4]}"
++        f"grad_None={len(gate_none)} nonfinite={len(gate_nonfinite)} "
++        f"weak={gate_weak[:4]} sample_missing={(gate_none + gate_nonfinite)[:4]} "
++        f"total_grad_norm={total_grad_norm:.3e}"
+     )
+     print(
+         f"H7 grad gate OK: {len(gate_params)} memory-write params, "
+-        f"0 grad-None, 0 zero-grad (W={MEMORY_BLOCK}, J={NUM_BLOCKS}, "
+-        f"H={EPISODIC_HOT_BLOCKS})"
++        f"0 grad-None, 0 non-finite, 0 weak "
++        f"(rel floor 1e-8; total_grad_norm={total_grad_norm:.3e}; "
++        f"W={node_W}, J={J}, H={EPISODIC_HOT_BLOCKS})"
+     )
+     model.zero_grad(set_to_none=True)
+     torch.manual_seed(42)
+@@ -267,16 +331,19 @@ def main():
+     params = model.count_parameters()
+     print(f"Parameters: {params['total']:,}")
+ 
+-    # Data
+-    ds = load_dataset("david-thrower/HelixLM-pretrain-1B-raw-balanced-5M-corrected-structure")
+-    texts = ds["pretrain_train"]['text'][:NUM_SAMPLES]
+-
+-    random.seed(42)
+-    random.shuffle(texts)
+-
+-    split_idx = ceil(NUM_SAMPLES * (1 - VAL_SPLIT))
+-    train_texts = texts[:split_idx]
+-    val_texts = texts[split_idx:]
++    # WSD needs a real horizon. Count full windows the same way the dataset
++    # will, then convert to optimizer steps (grad_accum_steps=1 in this demo).
++    windows_per_epoch = count_windows(train_texts, tokenizer, MAX_SEQ_LEN)
++    batches_per_epoch = (
++        ceil(windows_per_epoch / cfg.batch_size) if windows_per_epoch > 0 else 0
++    )
++    total_optimizer_steps = max(1, batches_per_epoch * EPOCHS)
++    print(
++        f"WSD horizon: {windows_per_epoch} windows/epoch, "
++        f"{batches_per_epoch} batches/epoch -> {total_optimizer_steps} optimizer steps "
++        f"(warmup={cfg.warmup_steps}, decay_frac={cfg.wsd_decay_frac}, "
++        f"min_lr_ratio={MIN_LR_RATIO})"
++    )
+ 
+     # Use PretrainTrainer (continuous windows) instead of the legacy Trainer
+     trainer = PretrainTrainer(
+@@ -288,6 +355,8 @@ def main():
+         output_dir="./checkpoints_multiscale_episodic_sweep_defaults",
+         example_prompts=EXAMPLE_PROMPTS,
+         generated_example_length=GENERATED_EXAMPLE_LENGTH,
++        total_optimizer_steps=total_optimizer_steps,
++        min_lr_ratio=MIN_LR_RATIO,
+     )
+ 
+     history = trainer.train(num_epochs=EPOCHS)
+diff --git a/test_ecmsa_fixed_stride.py b/test_ecmsa_fixed_stride.py
+new file mode 100644
+index 0000000..a14b611
+--- /dev/null
++++ b/test_ecmsa_fixed_stride.py
+@@ -0,0 +1,153 @@
++"""CPU tests for ECMSA fixed-stride wiring, init restoration, and write gradients."""
++import math
++
++import torch
++
++from helix_lm.config import HelixConfig
++from helix_lm.hf_model import HelixForCausalLM
++from helix_lm.nodes import ErrorCorrectingMultiScaleAttnNode
++
++
++WRITE_PARAM_NAMES = (
++    "pool_query", "pool_kv", "pool_out", "update_q", "update_kv",
++    "update_out", "update_gate", "memory_norm",
++)
++
++
++def _tiny_cfg(seq_len, fixed_stride, hot_blocks=2, k=16, local_window=8, views=4):
++    return HelixConfig(
++        vocab_size=64,
++        seq_len=seq_len,
++        d_model=32,
++        n_heads=2,
++        n_columns=1,
++        nodes_per_column=(2,),
++        n_loops=1,
++        attention_mode="multi_scale_windowed",
++        local_window=local_window,
++        coarse_window=8,
++        compressed_windows=k,
++        compressed_views=views,
++        compressed_dim=16,
++        compressed_heads=1,
++        corrector_dim=16,
++        dropout=0.0,
++        attn_dropout=0.0,
++        use_titans_memory=False,
++        use_ssm=False,
++        compressed_qkv_ffn=True,
++        compressed_qkv_ffn_residual=True,
++        compressed_qkv_ffn_prenorm=True,
++        episodic_hot_cache=True,
++        episodic_hot_blocks=hot_blocks,
++        episodic_rehearsal_history=2,
++        episodic_rehearsal_replicas=1,
++        episodic_rehearsal_noise_std=0.05,
++        ecmsa_fixed_stride=fixed_stride,
++        strict_nan_check=True,
++        lr_schedule="wsd",
++        seed=7,
++    )
++
++
++def _is_write_param(name):
++    parts = name.split(".")
++    return parts[-1] in WRITE_PARAM_NAMES or (len(parts) >= 2 and parts[-2] in WRITE_PARAM_NAMES)
++
++
++def _ecmsa_nodes(model):
++    return [m for m in model.modules() if isinstance(m, ErrorCorrectingMultiScaleAttnNode)]
++
++
++def test_memory_block_and_J_follow_flag():
++    cases = [
++        (96, True, 96 // 16),
++        (256, True, 256 // 16),
++        (256, False, 8),
++        (2048, True, 2048 // 16),
++        (2048, False, 8),
++    ]
++    for seq_len, fixed_stride, expected_w in cases:
++        cfg = _tiny_cfg(seq_len, fixed_stride)
++        model = HelixForCausalLM(cfg)
++        nodes = _ecmsa_nodes(model)
++        assert nodes, "expected at least one ECMSA node"
++        w = int(nodes[0].memory_block)
++        assert w == expected_w, (seq_len, fixed_stride, w, expected_w)
++        j = math.ceil(seq_len / w)
++        assert j == math.ceil(seq_len / expected_w)
++        assert all(node.strict_nan_check is True for node in nodes)
++
++
++def test_construction_restores_intended_init():
++    cfg = _tiny_cfg(96, True)
++    model = HelixForCausalLM(cfg)
++    nodes = _ecmsa_nodes(model)
++    assert nodes
++    for node in nodes:
++        assert torch.allclose(
++            node.update_gate.bias.detach(),
++            torch.full_like(node.update_gate.bias, -2.0),
++            atol=1e-6,
++        )
++        for name in ("q_path_ffn", "k_path_ffn", "v_path_ffn"):
++            last = getattr(node, name)[-1]
++            assert last.weight.detach().abs().max().item() == 0.0
++            if last.bias is not None:
++                assert last.bias.detach().abs().max().item() == 0.0
++
++
++def test_write_params_receive_finite_nontrivial_gradients():
++    for seq_len, fixed_stride in ((96, True), (256, True), (2048, True), (256, False)):
++        torch.manual_seed(0)
++        cfg = _tiny_cfg(seq_len, fixed_stride)
++        model = HelixForCausalLM(cfg)
++        model.train()
++        ids = torch.randint(0, cfg.vocab_size, (2, seq_len))
++        out = model(input_ids=ids, labels=ids)
++        out.loss.backward()
++
++        write_params = [
++            (n, p) for n, p in model.named_parameters() if _is_write_param(n)
++        ]
++        assert write_params
++        total_norm = torch.sqrt(sum(
++            (p.grad.detach().float().norm() ** 2
++             for p in model.parameters() if p.grad is not None),
++            torch.zeros((), dtype=torch.float32),
++        )).item()
++        floor = 1e-9 if seq_len >= 2048 else 1e-8
++        for name, p in write_params:
++            assert p.grad is not None, (seq_len, fixed_stride, name)
++            assert torch.isfinite(p.grad).all(), (seq_len, fixed_stride, name)
++            rel = p.grad.detach().float().norm().item() / max(total_norm, 1e-30)
++            assert rel > floor, (seq_len, fixed_stride, name, rel)
++
++
++def test_cosine_consensus_zero_rows_no_gradient_explosion():
++    from helix_lm.nodes import RMSNorm, _ECMSAMemoryBase
++
++    torch.manual_seed(0)
++    stacked = torch.randn(1, 4, 3, 8, requires_grad=True)
++    with torch.no_grad():
++        stacked[0, 0] = 0.0
++    temp = torch.ones(1)
++    norm = RMSNorm(8)
++    out = _ECMSAMemoryBase._cosine_consensus(stacked, temp, norm)
++    out.sum().backward()
++    assert torch.isfinite(stacked.grad).all()
++    assert stacked.grad.abs().max().item() < 1e3
++
++
++def test_defaults_and_dead_config_keys():
++    cfg = HelixConfig(vocab_size=64, seq_len=32)
++    assert cfg.strict_nan_check is True
++    assert cfg.lr_schedule == "wsd"
++    # Legacy dead keys are dropped rather than re-serialized.
++    cfg_legacy = HelixConfig(
++        vocab_size=64, seq_len=32,
++        k_proj_dim=16, gate_sinkhorn_iters=3, ecmsa_sliding=True,
++    )
++    assert "k_proj_dim" not in cfg_legacy.to_dict()
++    assert "gate_sinkhorn_iters" not in cfg_legacy.to_dict()
++    assert "ecmsa_sliding" not in cfg_legacy.to_dict()

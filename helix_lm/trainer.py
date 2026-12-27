@@ -51,8 +51,7 @@ def get_wsd_schedule_with_warmup(
     floor = float(min_lr_ratio)
     if floor >= 1.0:
         raise ValueError(
-            f"WSD with min_lr_ratio={floor} never decays; pass min_lr_ratio < 1 "
-            "(PretrainTrainer's default min_lr_ratio is 1.0)")
+            f"WSD with min_lr_ratio={floor} never decays; pass min_lr_ratio < 1")
     num_warmup_steps = max(1, int(num_warmup_steps))
     num_training_steps = max(num_warmup_steps + 1, int(num_training_steps))
     decay_steps = max(1, int(round(num_training_steps * float(decay_frac))))
@@ -363,7 +362,7 @@ class Trainer:
         # already passed optimizer steps (the released IT config: 172 -> 43).
         self._scheduler_warmup = max(1, cfg.warmup_steps)
         self._scheduler_cycles = 0.5
-        self._scheduler_min_lr = 0.1
+        self._scheduler_min_lr = float(getattr(cfg, "min_lr_ratio", 0.1))
         self.scheduler = None
 
         self.global_step = 0
@@ -428,14 +427,33 @@ class Trainer:
             steps_per_epoch = math.ceil(
                 len(self.train_loader) / self.grad_accum_steps
             )
-            total_optimizer_steps = steps_per_epoch * self.cfg.epochs
-            self.scheduler = get_cosine_schedule_with_warmup(
-                self.optimizer,
-                num_warmup_steps=self._scheduler_warmup,
-                num_training_steps=total_optimizer_steps,
-                num_cycles=self._scheduler_cycles,
-                min_lr_ratio=self._scheduler_min_lr,
-            )
+            total_epochs = getattr(self, "_num_epochs", None) or self.cfg.epochs
+            total_optimizer_steps = steps_per_epoch * total_epochs
+            schedule = getattr(self.cfg, "lr_schedule", "wsd")
+            if schedule == "wsd":
+                self.scheduler = get_wsd_schedule_with_warmup(
+                    self.optimizer,
+                    num_warmup_steps=self._scheduler_warmup,
+                    num_training_steps=total_optimizer_steps,
+                    decay_frac=getattr(self.cfg, "wsd_decay_frac", 0.2),
+                    min_lr_ratio=self._scheduler_min_lr,
+                )
+            elif schedule == "constant":
+                self.scheduler = get_cosine_schedule_with_warmup(
+                    self.optimizer,
+                    num_warmup_steps=self._scheduler_warmup,
+                    num_training_steps=total_optimizer_steps,
+                    num_cycles=self._scheduler_cycles,
+                    min_lr_ratio=1.0,
+                )
+            else:
+                self.scheduler = get_cosine_schedule_with_warmup(
+                    self.optimizer,
+                    num_warmup_steps=self._scheduler_warmup,
+                    num_training_steps=total_optimizer_steps,
+                    num_cycles=self._scheduler_cycles,
+                    min_lr_ratio=self._scheduler_min_lr,
+                )
 
         pbar = tqdm(
             self.train_loader,
@@ -667,6 +685,7 @@ class Trainer:
     ) -> Dict[str, Any]:
         """Train for specified number of epochs."""
         epochs = num_epochs or self.cfg.epochs
+        self._num_epochs = epochs
         effective_batch = self.cfg.batch_size * self.grad_accum_steps
 
         if self.verbose:
@@ -770,8 +789,10 @@ class PretrainTrainer(Trainer):
 
     Args:
         total_optimizer_steps: Optional known number of total optimizer steps.
-            If None, a constant LR after warmup is used (min_lr_ratio=1.0).
-        min_lr_ratio: Minimum learning rate ratio for cosine decay (only used if total_optimizer_steps is not None).
+            WSD requires a horizon; if None, it is derived when the batch count is
+            known (indexed store / count_first), otherwise WSD raises.
+        min_lr_ratio: Minimum learning rate ratio for the decay phase. Defaults to
+            cfg.min_lr_ratio if set, else 0.1 (WSD default schedule needs < 1.0).
         buffer_size: Size of shuffle buffer for continuous window dataset.
         count_first: If True, perform a deterministic counting pass before the first
             training epoch to obtain the total number of batches. This enables an exact
@@ -866,7 +887,7 @@ class PretrainTrainer(Trainer):
         num_workers=0,
         total_optimizer_steps=None,
         max_optimizer_steps=None,
-        min_lr_ratio=1.0,
+        min_lr_ratio=None,
         checkpoint_every_steps=None,
         checkpoint_slots: int = 2,
         step_callback: Optional[Callable[[Dict[str, float]], None]] = None,
@@ -1189,13 +1210,11 @@ class PretrainTrainer(Trainer):
         if self.validation_batches is not None and self.validation_batches <= 0:
             raise ValueError("validation_batches must be positive")
         self.evaluation_callback = evaluation_callback
-        # F7: PretrainTrainer's constructor default min_lr_ratio=1.0 means "no
-        # decay". An explicit cfg.min_lr_ratio wins over that default (the default
-        # value itself is unchanged), so a config can ask for decay at all.
-        _cfg_min_lr_ratio = getattr(cfg, "min_lr_ratio", None)
-        if _cfg_min_lr_ratio is not None and float(min_lr_ratio) == 1.0:
-            min_lr_ratio = float(_cfg_min_lr_ratio)
-        self._scheduler_min_lr = min_lr_ratio if total_optimizer_steps is not None else 1.0
+        # WSD is the default schedule and needs min_lr_ratio < 1. Resolve the
+        # decay floor: explicit argument > cfg.min_lr_ratio > 0.1.
+        if min_lr_ratio is None:
+            min_lr_ratio = float(getattr(cfg, "min_lr_ratio", 0.1))
+        self._scheduler_min_lr = float(min_lr_ratio)
         self._lr_decay_warned = False
 
         self.count_first = count_first
@@ -1430,8 +1449,7 @@ class PretrainTrainer(Trainer):
         warnings.warn(
             f"lr_schedule={schedule!r} with min_lr_ratio="
             f"{float(self._scheduler_min_lr)} never decays: the LR is constant after "
-            "warmup. Pass min_lr_ratio < 1 (or cfg.min_lr_ratio) for a real decay; "
-            "PretrainTrainer's constructor default is 1.0.",
+            "warmup. Pass min_lr_ratio < 1 (or cfg.min_lr_ratio) for a real decay.",
             stacklevel=2,
         )
 
@@ -1445,7 +1463,7 @@ class PretrainTrainer(Trainer):
             "warmup_steps": int(self._scheduler_warmup),
             "cycles": float(self._scheduler_cycles),
             "min_lr_ratio": float(self._scheduler_min_lr),
-            "lr_schedule": str(getattr(self.cfg, "lr_schedule", "cosine")),
+            "lr_schedule": str(getattr(self.cfg, "lr_schedule", "wsd")),
             "wsd_decay_frac": float(getattr(self.cfg, "wsd_decay_frac", 0.2)),
         }
 
@@ -1582,17 +1600,27 @@ class PretrainTrainer(Trainer):
 
         # Initialize scheduler without relying on len
         if self.scheduler is None:
-            total_steps = self.total_optimizer_steps if self.total_optimizer_steps is not None else 10**9
-            schedule = getattr(self.cfg, "lr_schedule", "cosine")
+            total_steps = self.total_optimizer_steps
+            if total_steps is None and self._known_train_batches is not None:
+                total_epochs = getattr(self, "_num_epochs", None) or self.cfg.epochs
+                total_steps = (
+                    math.ceil(self._known_train_batches / self.grad_accum_steps)
+                    * int(total_epochs)
+                )
+            if total_steps is None:
+                total_steps = 10**9
+            schedule = getattr(self.cfg, "lr_schedule", "wsd")
             self._warn_if_lr_never_decays(schedule)
             if schedule == "wsd":
                 # WSD needs a real horizon: with total_steps=None (1e9) it would
                 # sit at peak LR forever, which is the failure it exists to fix.
-                if self.total_optimizer_steps is None:
-                    raise ValueError("lr_schedule='wsd' requires total_optimizer_steps")
+                if total_steps >= 10**9:
+                    raise ValueError(
+                        "lr_schedule='wsd' requires total_optimizer_steps (or a "
+                        "known batch count via train_store_dir/count_first)")
                 if float(self._scheduler_min_lr) >= 1.0:
                     raise ValueError(
-                        "lr_schedule='wsd' needs min_lr_ratio < 1; PretrainTrainer's "
+                        "lr_schedule='wsd' needs min_lr_ratio < 1; "
                         f"min_lr_ratio is {self._scheduler_min_lr}, which never decays")
                 self.scheduler = get_wsd_schedule_with_warmup(
                     self.optimizer,
@@ -1975,6 +2003,7 @@ class PretrainTrainer(Trainer):
         Override train to avoid using boolean context on self.val_loader.
         """
         epochs = num_epochs or self.cfg.epochs
+        self._num_epochs = epochs
         start_epoch = self._start_train_epoch if self._indexed_train else 1
         if start_epoch > epochs:
             return self.history

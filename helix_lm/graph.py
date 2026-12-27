@@ -192,8 +192,7 @@ class HelixGraph(nn.Module):
                     # dropout semantics identical.
                     "attn_dropout_resample_per_loop": getattr(
                         cfg, "attn_dropout_resample_per_loop", True),
-                    "strict_nan_check": getattr(cfg, "strict_nan_check", False),
-                    "sliding_windows": getattr(cfg, "ecmsa_sliding", False),
+                    "strict_nan_check": getattr(cfg, "strict_nan_check", True),
                     "compressed_stride": (
                         max(1, int(cfg.seq_len) // max(1, int(getattr(cfg, "compressed_windows", 8))))
                         if getattr(cfg, "ecmsa_fixed_stride", False) else None
@@ -214,7 +213,6 @@ class HelixGraph(nn.Module):
                         cfg, "episodic_rehearsal_replicas", 4),
                     "episodic_rehearsal_noise_std": getattr(
                         cfg, "episodic_rehearsal_noise_std", 0.05),
-                    # Issue 6: output_ffn_dim intentionally NOT passed.
                 }))
             elif use_full_attn:
                 column.append(("full_attn", {

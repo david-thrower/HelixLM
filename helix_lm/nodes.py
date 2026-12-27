@@ -89,8 +89,6 @@ class _ECMSAMemoryBase(HeteroNode):
     written only afterwards, so no within-block future information can enter.
     """
 
-    CONTENT_MEMORY_READ = True
-
     def __init__(
         self,
         d_model: int,
@@ -106,12 +104,10 @@ class _ECMSAMemoryBase(HeteroNode):
         corrector_type: str = "ffn",
         dropout: float = 0.0,
         attn_dropout: float = 0.0,
-        strict_nan_check: bool = False,
-        sliding_windows: bool = False,
+        strict_nan_check: bool = True,
         compressed_stride: Optional[int] = None,
         use_rope: bool = False,
         rope_theta: float = 10000.0,
-        output_ffn_dim: Optional[int] = None,
         compressed_qkv_ffn: bool = False,
         compressed_ffn_dim: Optional[int] = None,
         compressed_qkv_ffn_residual: bool = False,
@@ -157,9 +153,6 @@ class _ECMSAMemoryBase(HeteroNode):
             raise ValueError("episodic_rehearsal_replicas must be at least 1")
         if self.episodic_rehearsal_noise_std < 0:
             raise ValueError("episodic_rehearsal_noise_std must be non-negative")
-        # Accepted for config compatibility. Strategy 1 is always exact-sliding;
-        # Strategy 2 is always block-causal with a strictly lagged memory.
-        self.sliding_windows = bool(sliding_windows)
         self.strict_nan_check = bool(strict_nan_check)
         self.use_rope = bool(use_rope)
         self.rope_theta = float(rope_theta)
@@ -213,6 +206,15 @@ class _ECMSAMemoryBase(HeteroNode):
         self.update_out = nn.Linear(Dc, Dc)
         self.update_gate = nn.Linear(2 * Dc, Dc)
         self.memory_norm = RMSNorm(Dc)
+        self.register_buffer(
+            "slot_embed",
+            torch.randn(self.memory_slots, Dc, generator=torch.Generator().manual_seed(0x5107)) * 0.02,
+            persistent=False,
+        )
+        self.pool_q_norm = RMSNorm(self.compressed_head_dim)
+        self.pool_k_norm = RMSNorm(self.compressed_head_dim)
+        self.update_q_norm = RMSNorm(self.compressed_head_dim)
+        self.update_k_norm = RMSNorm(self.compressed_head_dim)
 
         # V independent content-addressed reads from the same memory bank.
         self.read_q = nn.ModuleList([nn.Linear(Dc, Dc) for _ in range(self.compressed_views)])
@@ -257,16 +259,6 @@ class _ECMSAMemoryBase(HeteroNode):
                 self.q_path_norm = RMSNorm(Dc)
                 self.k_path_norm = RMSNorm(Dc)
                 self.v_path_norm = RMSNorm(Dc)
-        if not self.CONTENT_MEMORY_READ:
-            # Strategy 2: position-dependent, not token-content-dependent, reads.
-            self.read_queries = nn.ParameterList([
-                nn.Parameter(torch.empty(self.memory_block, Dc))
-                for _ in range(self.compressed_views)
-            ])
-            self.memory_fusion_gate = nn.Linear(2 * d_model, 1)
-            self.memory_fusion_norm = RMSNorm(d_model)
-            self.block_output_norm = RMSNorm(d_model)
-
         self.consensus_type = consensus_type.lower()
         if self.consensus_type not in {"cosine", "mha"}:
             raise ValueError(f"Unknown consensus_type: {consensus_type}")
@@ -274,16 +266,14 @@ class _ECMSAMemoryBase(HeteroNode):
             self.view_cross_attn = nn.MultiheadAttention(
                 d_model, n_heads, dropout=attn_dropout, batch_first=True)
             self.view_consensus_norm = RMSNorm(d_model)
-            if self.CONTENT_MEMORY_READ:
-                self.cross_view_attn = nn.MultiheadAttention(
-                    d_model, n_heads, dropout=attn_dropout, batch_first=True)
-                self.cross_view_norm = RMSNorm(d_model)
+            self.cross_view_attn = nn.MultiheadAttention(
+                d_model, n_heads, dropout=attn_dropout, batch_first=True)
+            self.cross_view_norm = RMSNorm(d_model)
         else:
             self.view_consensus_temp = nn.Parameter(torch.ones(1))
             self.view_consensus_norm = RMSNorm(d_model)
-            if self.CONTENT_MEMORY_READ:
-                self.consensus_temp = nn.Parameter(torch.ones(1))
-                self.consensus_norm = RMSNorm(d_model)
+            self.consensus_temp = nn.Parameter(torch.ones(1))
+            self.consensus_norm = RMSNorm(d_model)
 
         corrector_hidden = corrector_dim if corrector_dim is not None else max(1, d_model // 2)
         self.corrector = nn.Sequential(
@@ -335,13 +325,8 @@ class _ECMSAMemoryBase(HeteroNode):
                 if module.bias is not None:
                     nn.init.zeros_(module.bias)
         nn.init.xavier_uniform_(self.pool_query)
-        if hasattr(self, "read_queries"):
-            for query in self.read_queries:
-                nn.init.xavier_uniform_(query)
         # Start with cautious writes/injections; the exact-local path remains dominant.
         nn.init.constant_(self.update_gate.bias, -2.0)
-        if hasattr(self, "memory_fusion_gate"):
-            nn.init.constant_(self.memory_fusion_gate.bias, -2.0)
 
     def _valid_mask(self, x, attention_mask):
         B, T, _ = x.shape
@@ -468,6 +453,8 @@ class _ECMSAMemoryBase(HeteroNode):
         q = self.pool_query.view(1, self.memory_slots, self.compressed_heads,
                                  self.compressed_head_dim).expand(N, -1, -1, -1)
         q = q.transpose(1, 2).contiguous()
+        k = self.pool_k_norm(k)
+        q = self.pool_q_norm(q)
         query_valid = block_has[:, None].expand(N, self.memory_slots)
         out = self._safe_attention(q, k, v, None, valid, query_valid)
         out = out.transpose(1, 2).reshape(N, self.memory_slots, Dc)
@@ -485,6 +472,8 @@ class _ECMSAMemoryBase(HeteroNode):
         k, v = kv.unbind(2)
         k = k.transpose(1, 2).contiguous()
         v = v.transpose(1, 2).contiguous()
+        k = self.update_k_norm(k)
+        q = self.update_q_norm(q)
         key_valid = has[:, None].expand(B, self.memory_slots)
         delta = self._safe_attention(q, k, v, None, key_valid, next_valid)
         delta = delta.transpose(1, 2).reshape(B, self.memory_slots, Dc)
@@ -563,7 +552,7 @@ class _ECMSAMemoryBase(HeteroNode):
         if not self.episodic_hot_cache:
             summaries, block_has = self._summarize_blocks(z_blocks, valid_blocks)
 
-        M = z.new_zeros(B, self.memory_slots, Dc)
+        M = self.slot_embed.unsqueeze(0).expand(B, -1, -1).to(device=z.device, dtype=z.dtype).clone()
         M_valid = torch.zeros(B, self.memory_slots, dtype=torch.bool, device=z.device)
         history, history_valid = [], []
         hot, rehearsal = [], []
@@ -587,6 +576,8 @@ class _ECMSAMemoryBase(HeteroNode):
                 k, v = kv.unbind(2)
                 k = k.transpose(1, 2).contiguous()
                 v = v.transpose(1, 2).contiguous()
+                k = self.update_k_norm(k)
+                q = self.update_q_norm(q)
                 key_valid = has[:, None].expand(B, self.memory_slots)
                 delta = self._safe_attention(q, k, v, None, key_valid, next_valid)
                 delta = delta.transpose(1, 2).reshape(B, self.memory_slots, Dc)
@@ -629,11 +620,7 @@ class _ECMSAMemoryBase(HeteroNode):
         H, Dh = self.compressed_heads, self.compressed_head_dim
         view_outputs = []
         for view in range(self.compressed_views):
-            if self.CONTENT_MEMORY_READ:
-                query_input = z_blocks
-            else:
-                query_input = self.read_queries[view].unsqueeze(0).expand(N, W, Dc)
-            q = self.read_q[view](query_input)
+            q = self.read_q[view](z_blocks)
             kv = self.read_kv[view](memory)
             if self.compressed_qkv_ffn:
                 # Split read_kv's 2*Dc output so k and v each get their own
@@ -662,7 +649,14 @@ class _ECMSAMemoryBase(HeteroNode):
 
     @staticmethod
     def _cosine_consensus(stacked, temp, norm):
-        normalized = F.normalize(stacked, dim=-1, p=2)
+        # Zero-memory blocks produce zero view vectors. F.normalize's default
+        # eps=1e-12 turns those into a ~1e12 backward amplification; mask them.
+        vec_norm = torch.linalg.vector_norm(stacked, dim=-1, keepdim=True)
+        normalized = torch.where(
+            vec_norm > 1e-6,
+            stacked / vec_norm.clamp_min(1e-6),
+            torch.zeros_like(stacked),
+        )
         similarity = torch.matmul(normalized, normalized.transpose(-2, -1))
         confidence = similarity.mean(dim=-1)
         weights = F.softmax(confidence * temp, dim=-1).unsqueeze(-1)
@@ -708,8 +702,6 @@ class ErrorCorrectingMultiScaleAttnNode(_ECMSAMemoryBase):
 
     Complexity for fixed windows, memory slots, views, and model widths: O(T).
     """
-
-    CONTENT_MEMORY_READ = True
 
     def forward(self, x, state=None, cache=None, attention_mask=None, **kwargs) -> Tuple[torch.Tensor, Any]:
         # F6: the per-forward dropout mask (only used when

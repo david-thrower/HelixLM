@@ -62,7 +62,6 @@ class HelixConfig(PretrainedConfig):
         attention_mode: str = "hybrid",  # "linear", "full", "hybrid"
         hybrid_full_attention_interval: int = 4,
         n_heads: int = 4,
-        k_proj_dim: int = 32,
         dropout: float = 0.05,
         attn_dropout: float = 0.1,  # Higher dropout specifically for attention nodes
         # F6: True = resample attention dropout on every read loop (today's
@@ -82,9 +81,8 @@ class HelixConfig(PretrainedConfig):
         corrector_dim: Optional[int] = None,
         consensus_type: str = "cosine",
         corrector_type: str = "ffn",
-        strict_nan_check: bool = False,         # Issue 1: raise on corrupt NaN (opt-in)
-        ecmsa_sliding: bool = False,            # C7: true causal sliding local/coarse windows (opt-in)
-        ecmsa_fixed_stride: bool = False,       # C7: compressed boundaries every seq_len//K tokens (opt-in)
+        strict_nan_check: bool = True,          # raise on corrupt NaN (default on)
+        ecmsa_fixed_stride: bool = False,       # compressed boundaries every seq_len//K tokens
         compressed_qkv_ffn: bool = False,        # ABLATION: per-component q/k/v FFNs after the compressed down-proj
         compressed_ffn_dim: Optional[int] = None,  # hidden width of each; None -> follow ffn_expansion
         compressed_qkv_ffn_residual: bool = False,  # projection + FFN(projection), identity-initialized
@@ -121,7 +119,6 @@ class HelixConfig(PretrainedConfig):
         lateral_p: float = 0.5,
         vertical_depth: int = 2,
         vertical_p: float = 0.7,
-        gate_sinkhorn_iters: int = 5,
         honor_nodes_per_column: bool = False,   # build exactly nodes_per_column[i] processing nodes
 
         # --- FFN ---
@@ -137,7 +134,7 @@ class HelixConfig(PretrainedConfig):
         epochs: int = 100,
         warmup_steps: int = 100,
         grad_clip: float = 1.0,
-        lr_schedule: str = "cosine",     # "cosine" | "wsd" | "constant"
+        lr_schedule: str = "wsd",        # "cosine" | "wsd" | "constant" (WSD default)
         wsd_decay_frac: float = 0.2,     # fraction of steps spent in the decay phase
 
         # --- Initialization ---
@@ -209,7 +206,6 @@ class HelixConfig(PretrainedConfig):
         self.attention_mode = attention_mode
         self.hybrid_full_attention_interval = hybrid_full_attention_interval
         self.n_heads = n_heads
-        self.k_proj_dim = k_proj_dim
         self.dropout = dropout
         self.attn_dropout = attn_dropout
         self.attn_dropout_resample_per_loop = attn_dropout_resample_per_loop
@@ -225,12 +221,10 @@ class HelixConfig(PretrainedConfig):
         self.corrector_dim = corrector_dim
         self.consensus_type = consensus_type
         self.corrector_type = corrector_type
-        self.strict_nan_check = strict_nan_check
-        # C7 (opt-in, default off so released checkpoints keep their behaviour):
-        # sliding windows + fixed-stride compressed boundaries make ECMSA
-        # length-invariant and remove the window-start blind spot. Changing
-        # either flag on a trained checkpoint changes its outputs -> retrain.
-        self.ecmsa_sliding = bool(ecmsa_sliding)
+        self.strict_nan_check = bool(strict_nan_check)
+        # Fixed-stride compressed boundaries make ECMSA length-invariant and
+        # remove the window-start blind spot. Changing this flag on a trained
+        # checkpoint changes its outputs -> retrain.
         self.ecmsa_fixed_stride = bool(ecmsa_fixed_stride)
         self.compressed_qkv_ffn = bool(compressed_qkv_ffn)
         self.compressed_ffn_dim = compressed_ffn_dim
@@ -291,7 +285,6 @@ class HelixConfig(PretrainedConfig):
         self.lateral_p = lateral_p
         self.vertical_depth = vertical_depth
         self.vertical_p = vertical_p
-        self.gate_sinkhorn_iters = gate_sinkhorn_iters
         self.honor_nodes_per_column = honor_nodes_per_column
 
         # --- FFN ---
@@ -329,6 +322,10 @@ class HelixConfig(PretrainedConfig):
         # Not stored on the model config (see GENERATION_KEYS); legacy values
         # passed by old configs are dropped here, before PretrainedConfig sees them.
         for _key in GENERATION_KEYS:
+            kwargs.pop(_key, None)
+        # Removed dead config keys: drop them from legacy config.json files so
+        # they are not re-serialized as unknown attributes.
+        for _key in ("k_proj_dim", "gate_sinkhorn_iters", "ecmsa_sliding"):
             kwargs.pop(_key, None)
 
         # --- Chat ---
