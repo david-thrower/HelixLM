@@ -28,6 +28,12 @@ EXAMPLE_PROMPTS = [
 GENERATED_EXAMPLE_LENGTH = 50
 
 
+# Do not change
+ECMSA_FIXED_STRIDE = False
+if MAX_SEQ_LEN >= 256:
+    ECMSA_FIXED_STRIDE = True
+
+
 def count_windows(texts, tokenizer, seq_len):
     """Count full seq_len windows exactly as ContinuousWindowDataset yields them.
 
@@ -85,6 +91,7 @@ def main():
         episodic_rehearsal_replicas=4,
         episodic_rehearsal_noise_std=0.05,
         consensus_type="cosine",
+        ecmsa_fixed_stride=ECMSA_FIXED_STRIDE,
         corrector_type="ffn",
         dropout=0.0,
         attn_dropout=0.0,
