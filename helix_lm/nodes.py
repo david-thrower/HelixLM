@@ -66,7 +66,11 @@ class RMSNorm(nn.Module):
 
 
 class HeteroNode(nn.Module):
-    """Base class for all heterogeneous nodes."""
+    """Base class for all heterogeneous nodes.
+
+    Node subclasses that hand-initialize a Linear/Embedding must mark it with
+    ``module._custom_init = True`` so HelixLMCore's generic init skips it.
+    """
     def __init__(self, d_model: int):
         super().__init__()
         self.d_model = d_model
@@ -324,6 +328,7 @@ class _ECMSAMemoryBase(HeteroNode):
                 nn.init.xavier_uniform_(module.weight)
                 if module.bias is not None:
                     nn.init.zeros_(module.bias)
+                module._custom_init = True
         nn.init.xavier_uniform_(self.pool_query)
         # Start with cautious writes/injections; the exact-local path remains dominant.
         nn.init.constant_(self.update_gate.bias, -2.0)
@@ -753,10 +758,11 @@ class LinearAttnNode(HeteroNode):
         return F.elu(x) + 1.0
 
     def _reset_parameters(self):
-        nn.init.xavier_uniform_(self.q_proj.weight)
-        nn.init.xavier_uniform_(self.k_proj.weight)
-        nn.init.xavier_uniform_(self.v_proj.weight)
-        nn.init.xavier_uniform_(self.out_proj.weight)
+        for module in (self.q_proj, self.k_proj, self.v_proj, self.out_proj):
+            nn.init.xavier_uniform_(module.weight)
+            if module.bias is not None:
+                nn.init.zeros_(module.bias)
+            module._custom_init = True
 
     def forward(self, x: torch.Tensor, state: Any = None, cache: Any = None, attention_mask: Optional[torch.Tensor] = None, **kwargs) -> Tuple[torch.Tensor, Any]:
         B, T, D = x.shape
@@ -833,10 +839,11 @@ class FullAttnNode(HeteroNode):
         self._reset_parameters()
 
     def _reset_parameters(self):
-        nn.init.xavier_uniform_(self.q_proj.weight)
-        nn.init.xavier_uniform_(self.k_proj.weight)
-        nn.init.xavier_uniform_(self.v_proj.weight)
-        nn.init.xavier_uniform_(self.out_proj.weight)
+        for module in (self.q_proj, self.k_proj, self.v_proj, self.out_proj):
+            nn.init.xavier_uniform_(module.weight)
+            if module.bias is not None:
+                nn.init.zeros_(module.bias)
+            module._custom_init = True
 
     def forward(self, x: torch.Tensor, state: Any = None, cache: Any = None, attention_mask: Optional[torch.Tensor] = None, **kwargs) -> Tuple[torch.Tensor, Any]:
         B, T, D = x.shape
@@ -891,8 +898,11 @@ class DenseNode(HeteroNode):
         self.w1 = nn.Linear(d_model, h)
         self.w2 = nn.Linear(h, d_model)
         self.dropout = nn.Dropout(dropout)
-        nn.init.xavier_uniform_(self.w1.weight)
-        nn.init.xavier_uniform_(self.w2.weight)
+        for module in (self.w1, self.w2):
+            nn.init.xavier_uniform_(module.weight)
+            if module.bias is not None:
+                nn.init.zeros_(module.bias)
+            module._custom_init = True
 
     def forward(self, x: torch.Tensor, state: Any = None, cache: Any = None, attention_mask: Optional[torch.Tensor] = None, **kwargs) -> Tuple[torch.Tensor, Any]:
         x = self.norm(x)
@@ -910,9 +920,9 @@ class SwiGLUNode(HeteroNode):
         self.up = nn.Linear(d_model, h, bias=False)
         self.down = nn.Linear(h, d_model, bias=False)
         self.dropout = nn.Dropout(dropout)
-        nn.init.xavier_uniform_(self.gate.weight)
-        nn.init.xavier_uniform_(self.up.weight)
-        nn.init.xavier_uniform_(self.down.weight)
+        for module in (self.gate, self.up, self.down):
+            nn.init.xavier_uniform_(module.weight)
+            module._custom_init = True
 
     def forward(self, x: torch.Tensor, state: Any = None, cache: Any = None, attention_mask: Optional[torch.Tensor] = None, **kwargs) -> Tuple[torch.Tensor, Any]:
         x = self.norm(x)
@@ -1027,6 +1037,9 @@ class GateNode(HeteroNode):
         self.out_proj = nn.Linear(d_model, d_model)
         self.dropout = nn.Dropout(dropout)
         nn.init.xavier_uniform_(self.out_proj.weight)
+        if self.out_proj.bias is not None:
+            nn.init.zeros_(self.out_proj.bias)
+        self.out_proj._custom_init = True
 
     def set_n_preds(self, n_preds: int):
         """Re-size (or remove) mixing weights to match the actual wiring."""
@@ -1105,10 +1118,9 @@ class TitansMemoryNode(HeteroNode):
         self.out_proj = nn.Linear(d_model, d_model, bias=False)
         self.dropout = nn.Dropout(dropout)
 
-        nn.init.xavier_uniform_(self.k_proj.weight)
-        nn.init.xavier_uniform_(self.v_proj.weight)
-        nn.init.xavier_uniform_(self.q_proj.weight)
-        nn.init.xavier_uniform_(self.out_proj.weight)
+        for module in (self.k_proj, self.v_proj, self.q_proj, self.out_proj):
+            nn.init.xavier_uniform_(module.weight)
+            module._custom_init = True
 
     def _init_memory(self, batch_size: int, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
         """Initialize a zero memory tensor for a new batch."""

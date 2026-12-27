@@ -45,6 +45,9 @@ class ACTHalting(nn.Module):
         self.halt = nn.Linear(dim, 1)
         self.threshold = threshold
         nn.init.xavier_uniform_(self.halt.weight)
+        if self.halt.bias is not None:
+            nn.init.zeros_(self.halt.bias)
+        self.halt._custom_init = True
 
     def forward(self, h: torch.Tensor):
         return torch.sigmoid(self.halt(h)).squeeze(-1)

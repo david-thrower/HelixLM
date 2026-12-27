@@ -52,42 +52,14 @@ class HelixLMCore(nn.Module):
         # was never read, and rope.py used a different (interleaved) pairing
         # than nodes.apply_rotary, so both were removed.
 
-        # Keep node/block custom init: apply the generic init only to the
-        # embedding and (optional) output head. Graph nodes, LTI injection,
-        # ACT and residual-FFN identity init must survive.
-        self.embed.apply(self._init_weights)
-        if self.head is not None:
-            self.head.apply(self._init_weights)
-        self._restore_node_inits()
-
-    def _restore_node_inits(self):
-        """Restore node-level init that self.apply(_init_weights) clobbers (G3).
-
-        _init_weights redraws every nn.Linear weight as normal(0, initializer_range)
-        and zeroes every bias. That overwrites the ECMSA cautious-gate bias
-        (update_gate.bias = -2.0) and the identity (zero) init of the residual
-        q/k/v FFN output projections. Restore only those targeted values under
-        no_grad; do not re-run node _reset_parameters (it would re-randomise the
-        residual FFN last layers and shift the RNG stream).
-        """
-        with torch.no_grad():
-            for module in self.modules():
-                update_gate = getattr(module, "update_gate", None)
-                bias = getattr(update_gate, "bias", None)
-                if bias is not None:
-                    bias.fill_(-2.0)
-                if getattr(module, "compressed_qkv_ffn", False) and getattr(
-                    module, "compressed_qkv_ffn_residual", False
-                ):
-                    for name in ("q_path_ffn", "k_path_ffn", "v_path_ffn"):
-                        ffn = getattr(module, name, None)
-                        if ffn is None:
-                            continue
-                        last = ffn[-1]
-                        if getattr(last, "weight", None) is not None:
-                            last.weight.zero_()
-                        if getattr(last, "bias", None) is not None:
-                            last.bias.zero_()
+        # Historical generic init: normal(0, initializer_range) + zero bias for
+        # every Linear/Embedding that did not opt into a hand-set init. Node
+        # subclasses mark their custom-initialized Linears with
+        # ``module._custom_init = True`` so their init survives this pass.
+        for module in self.modules():
+            if getattr(module, "_custom_init", False):
+                continue
+            self._init_weights(module)
 
     def _init_weights(self, module):
         if isinstance(module, nn.Linear):

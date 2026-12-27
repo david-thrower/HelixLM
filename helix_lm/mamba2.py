@@ -92,6 +92,7 @@ class Mamba2SSD(nn.Module):
         dt_init_std = self.dt_rank**-0.5
         nn.init.uniform_(self.dt_proj.weight, -dt_init_std, dt_init_std)
         nn.init.constant_(self.dt_proj.bias, math.log(0.5))
+        self.dt_proj._custom_init = True
 
     def forward(self, x: torch.Tensor, state: Optional[torch.Tensor] = None) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
         """

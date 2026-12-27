@@ -151,3 +151,63 @@ def test_defaults_and_dead_config_keys():
     assert "k_proj_dim" not in cfg_legacy.to_dict()
     assert "gate_sinkhorn_iters" not in cfg_legacy.to_dict()
     assert "ecmsa_sliding" not in cfg_legacy.to_dict()
+
+
+def test_generic_init_restored_for_unmarked_linears():
+    """Iteration 2: unmarked Linears get generic normal(0, init_range)+zero bias;
+    node-level custom inits survive via per-module _custom_init flags."""
+    import torch.nn as nn
+
+    from helix_lm.mamba2 import Mamba2SSD
+    from helix_lm.nodes import (
+        DenseNode, FullAttnNode, GateNode, LinearAttnNode, SwiGLUNode,
+        TitansMemoryNode,
+    )
+    from helix_lm.recurrent import ACTHalting
+
+    cfg = _tiny_cfg(96, True)
+    cfg.n_columns = 2
+    cfg.nodes_per_column = (2, 2)
+    cfg.initializer_range = 0.5  # distinctive: generic normal std 0.5 vs xavier ~0.1
+    model = HelixForCausalLM(cfg)
+    core = model.model
+    unmarked = [
+        m for m in core.modules()
+        if isinstance(m, nn.Linear) and not getattr(m, "_custom_init", False)
+    ]
+    assert unmarked, "expected at least one unmarked Linear (e.g. graph merge)"
+    for module in unmarked:
+        if module.bias is not None:
+            assert module.bias.detach().abs().max().item() == 0.0
+        assert module.weight.detach().std().item() > 0.25
+
+    ecmsa = next(m for m in model.modules() if isinstance(m, ErrorCorrectingMultiScaleAttnNode))
+    assert torch.allclose(
+        ecmsa.update_gate.bias.detach(), torch.full_like(ecmsa.update_gate.bias, -2.0))
+    assert getattr(ecmsa.qkv_proj, "_custom_init", False)
+    assert ecmsa.qkv_proj.weight.detach().std().item() < 0.25
+
+    for node in (LinearAttnNode(32, n_heads=2), FullAttnNode(32, n_heads=2, use_rope=False)):
+        assert node.q_proj.bias.detach().abs().max().item() == 0.0
+        assert getattr(node.q_proj, "_custom_init", False)
+    la = LinearAttnNode(32, n_heads=2)
+    assert not getattr(la.q_feat, "_custom_init", False)
+
+    dense = DenseNode(32)
+    assert dense.w1.bias.detach().abs().max().item() == 0.0
+    assert getattr(dense.w1, "_custom_init", False)
+    swiglu = SwiGLUNode(32)
+    assert getattr(swiglu.gate, "_custom_init", False)
+    gate = GateNode(32, n_preds=2)
+    assert gate.out_proj.bias.detach().abs().max().item() == 0.0
+    assert getattr(gate.out_proj, "_custom_init", False)
+    titans = TitansMemoryNode(32)
+    assert getattr(titans.k_proj, "_custom_init", False)
+    act = ACTHalting(32)
+    assert act.halt.bias.detach().abs().max().item() == 0.0
+    assert getattr(act.halt, "_custom_init", False)
+    mamba = Mamba2SSD(32, d_state=8)
+    assert getattr(mamba.dt_proj, "_custom_init", False)
+    assert not getattr(mamba.in_proj, "_custom_init", False)
+    assert torch.allclose(
+        mamba.dt_proj.bias.detach(), torch.full_like(mamba.dt_proj.bias, math.log(0.5)))
