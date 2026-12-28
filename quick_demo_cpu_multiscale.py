@@ -41,7 +41,7 @@ D_MODEL = 256             # small_v2 width
 N_HEADS = D_MODEL // 64   # 4 at D_MODEL=256; must divide D_MODEL
 
 EPOCHS = 2
-NUM_SAMPLES = 750
+NUM_SAMPLES = 12999
 VAL_SPLIT = 0.1
 BATCH_SIZE = 8
 LR = 5e-4
@@ -266,8 +266,8 @@ def main():
     )
 
     # Data
-    ds = load_dataset("david-thrower/HelixLM-pretrain-1B-raw-balanced-5M-corrected-structure")
-    texts = ds["pretrain_train"]['text'][:NUM_SAMPLES]
+    ds = load_dataset("david-thrower/tiny-stories-mini-96-seq-len-50000-samples")
+    texts = ds['train']['text'][:NUM_SAMPLES]
 
     random.seed(42)
     random.shuffle(texts)
