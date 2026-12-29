@@ -122,6 +122,9 @@ class _ECMSAMemoryBase(HeteroNode):
         episodic_rehearsal_replicas: int = 4,
         episodic_rehearsal_noise_std: float = 0.05,
         attn_dropout_resample_per_loop: bool = True,
+        qk_norm: bool = True,
+        write_norm: bool = False,
+        sqrt_divisor: bool = False,
     ):
         super().__init__(d_model)
         if d_model % n_heads != 0:
@@ -169,6 +172,9 @@ class _ECMSAMemoryBase(HeteroNode):
         # resample-every-loop behaviour, so default numerics are unchanged;
         # False draws one mask per forward and reuses it in every loop.
         self.attn_dropout_resample_per_loop = bool(attn_dropout_resample_per_loop)
+        self.qk_norm = bool(qk_norm)
+        self.write_norm_enabled = bool(write_norm)
+        self.sqrt_divisor = bool(sqrt_divisor)
         self._loop_dropout_mask = None
 
         Dc = compressed_dim if compressed_dim is not None else max(1, d_model // 2)
@@ -215,10 +221,13 @@ class _ECMSAMemoryBase(HeteroNode):
             torch.randn(self.memory_slots, Dc, generator=torch.Generator().manual_seed(0x5107)) * 0.02,
             persistent=False,
         )
-        self.pool_q_norm = RMSNorm(self.compressed_head_dim)
-        self.pool_k_norm = RMSNorm(self.compressed_head_dim)
-        self.update_q_norm = RMSNorm(self.compressed_head_dim)
-        self.update_k_norm = RMSNorm(self.compressed_head_dim)
+        if self.qk_norm:
+            self.pool_q_norm = RMSNorm(self.compressed_head_dim)
+            self.pool_k_norm = RMSNorm(self.compressed_head_dim)
+            self.update_q_norm = RMSNorm(self.compressed_head_dim)
+            self.update_k_norm = RMSNorm(self.compressed_head_dim)
+        if self.write_norm_enabled:
+            self.write_norm = RMSNorm(Dc)
 
         # V independent content-addressed reads from the same memory bank.
         self.read_q = nn.ModuleList([nn.Linear(Dc, Dc) for _ in range(self.compressed_views)])
@@ -458,8 +467,9 @@ class _ECMSAMemoryBase(HeteroNode):
         q = self.pool_query.view(1, self.memory_slots, self.compressed_heads,
                                  self.compressed_head_dim).expand(N, -1, -1, -1)
         q = q.transpose(1, 2).contiguous()
-        k = self.pool_k_norm(k)
-        q = self.pool_q_norm(q)
+        if self.qk_norm:
+            k = self.pool_k_norm(k)
+            q = self.pool_q_norm(q)
         query_valid = block_has[:, None].expand(N, self.memory_slots)
         out = self._safe_attention(q, k, v, None, valid, query_valid)
         out = out.transpose(1, 2).reshape(N, self.memory_slots, Dc)
@@ -477,8 +487,9 @@ class _ECMSAMemoryBase(HeteroNode):
         k, v = kv.unbind(2)
         k = k.transpose(1, 2).contiguous()
         v = v.transpose(1, 2).contiguous()
-        k = self.update_k_norm(k)
-        q = self.update_q_norm(q)
+        if self.qk_norm:
+            k = self.update_k_norm(k)
+            q = self.update_q_norm(q)
         key_valid = has[:, None].expand(B, self.memory_slots)
         delta = self._safe_attention(q, k, v, None, key_valid, next_valid)
         delta = delta.transpose(1, 2).reshape(B, self.memory_slots, Dc)
@@ -519,7 +530,12 @@ class _ECMSAMemoryBase(HeteroNode):
         weights = block_has.to(summaries.dtype)
         count = weights.sum(dim=1)
         S = (summaries * weights[:, :, None, None]).sum(dim=1)
-        S = S / count.clamp_min(1.0)[:, None, None]
+        if self.sqrt_divisor:
+            S = S / count.clamp_min(1.0).sqrt()[:, None, None]
+        else:
+            S = S / count.clamp_min(1.0)[:, None, None]
+        if self.write_norm_enabled:
+            S = self.write_norm(S)
         return S, count > 0
 
     def _hot_history(self, z, hot):
@@ -581,8 +597,9 @@ class _ECMSAMemoryBase(HeteroNode):
                 k, v = kv.unbind(2)
                 k = k.transpose(1, 2).contiguous()
                 v = v.transpose(1, 2).contiguous()
-                k = self.update_k_norm(k)
-                q = self.update_q_norm(q)
+                if self.qk_norm:
+                    k = self.update_k_norm(k)
+                    q = self.update_q_norm(q)
                 key_valid = has[:, None].expand(B, self.memory_slots)
                 delta = self._safe_attention(q, k, v, None, key_valid, next_valid)
                 delta = delta.transpose(1, 2).reshape(B, self.memory_slots, Dc)

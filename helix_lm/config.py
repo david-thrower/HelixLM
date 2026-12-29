@@ -83,6 +83,9 @@ class HelixConfig(PretrainedConfig):
         corrector_type: str = "ffn",
         strict_nan_check: bool = True,          # raise on corrupt NaN (default on)
         ecmsa_fixed_stride: bool = False,       # compressed boundaries every seq_len//K tokens
+        ecmsa_qk_norm: bool = True,             # G2: pool/update per-head QK-norm
+        ecmsa_write_norm: bool = False,         # RMSNorm on consolidation summary S
+        ecmsa_sqrt_divisor: bool = True,       # removed_decay: S / count.sqrt()
         compressed_qkv_ffn: bool = False,        # ABLATION: per-component q/k/v FFNs after the compressed down-proj
         compressed_ffn_dim: Optional[int] = None,  # hidden width of each; None -> follow ffn_expansion
         compressed_qkv_ffn_residual: bool = False,  # projection + FFN(projection), identity-initialized
@@ -226,6 +229,9 @@ class HelixConfig(PretrainedConfig):
         # remove the window-start blind spot. Changing this flag on a trained
         # checkpoint changes its outputs -> retrain.
         self.ecmsa_fixed_stride = bool(ecmsa_fixed_stride)
+        self.ecmsa_qk_norm = bool(ecmsa_qk_norm)
+        self.ecmsa_write_norm = bool(ecmsa_write_norm)
+        self.ecmsa_sqrt_divisor = bool(ecmsa_sqrt_divisor)
         self.compressed_qkv_ffn = bool(compressed_qkv_ffn)
         self.compressed_ffn_dim = compressed_ffn_dim
         self.compressed_qkv_ffn_residual = bool(compressed_qkv_ffn_residual)

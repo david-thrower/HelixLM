@@ -193,6 +193,9 @@ class HelixGraph(nn.Module):
                     "attn_dropout_resample_per_loop": getattr(
                         cfg, "attn_dropout_resample_per_loop", True),
                     "strict_nan_check": getattr(cfg, "strict_nan_check", True),
+                    "qk_norm": getattr(cfg, "ecmsa_qk_norm", True),
+                    "write_norm": getattr(cfg, "ecmsa_write_norm", False),
+                    "sqrt_divisor": getattr(cfg, "ecmsa_sqrt_divisor", False),
                     "compressed_stride": (
                         max(1, int(cfg.seq_len) // max(1, int(getattr(cfg, "compressed_windows", 8))))
                         if getattr(cfg, "ecmsa_fixed_stride", False) else None

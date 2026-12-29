@@ -1,0 +1,130 @@
+diff --git a/helix_lm/config.py b/helix_lm/config.py
+index fd8263e..56b6ee8 100644
+--- a/helix_lm/config.py
++++ b/helix_lm/config.py
+@@ -83,6 +83,9 @@ class HelixConfig(PretrainedConfig):
+         corrector_type: str = "ffn",
+         strict_nan_check: bool = True,          # raise on corrupt NaN (default on)
+         ecmsa_fixed_stride: bool = False,       # compressed boundaries every seq_len//K tokens
++        ecmsa_qk_norm: bool = True,             # G2: pool/update per-head QK-norm
++        ecmsa_write_norm: bool = False,         # RMSNorm on consolidation summary S
++        ecmsa_sqrt_divisor: bool = True,       # removed_decay: S / count.sqrt()
+         compressed_qkv_ffn: bool = False,        # ABLATION: per-component q/k/v FFNs after the compressed down-proj
+         compressed_ffn_dim: Optional[int] = None,  # hidden width of each; None -> follow ffn_expansion
+         compressed_qkv_ffn_residual: bool = False,  # projection + FFN(projection), identity-initialized
+@@ -226,6 +229,9 @@ class HelixConfig(PretrainedConfig):
+         # remove the window-start blind spot. Changing this flag on a trained
+         # checkpoint changes its outputs -> retrain.
+         self.ecmsa_fixed_stride = bool(ecmsa_fixed_stride)
++        self.ecmsa_qk_norm = bool(ecmsa_qk_norm)
++        self.ecmsa_write_norm = bool(ecmsa_write_norm)
++        self.ecmsa_sqrt_divisor = bool(ecmsa_sqrt_divisor)
+         self.compressed_qkv_ffn = bool(compressed_qkv_ffn)
+         self.compressed_ffn_dim = compressed_ffn_dim
+         self.compressed_qkv_ffn_residual = bool(compressed_qkv_ffn_residual)
+diff --git a/helix_lm/graph.py b/helix_lm/graph.py
+index 46da764..f2623e5 100644
+--- a/helix_lm/graph.py
++++ b/helix_lm/graph.py
+@@ -193,6 +193,9 @@ class HelixGraph(nn.Module):
+                     "attn_dropout_resample_per_loop": getattr(
+                         cfg, "attn_dropout_resample_per_loop", True),
+                     "strict_nan_check": getattr(cfg, "strict_nan_check", True),
++                    "qk_norm": getattr(cfg, "ecmsa_qk_norm", True),
++                    "write_norm": getattr(cfg, "ecmsa_write_norm", False),
++                    "sqrt_divisor": getattr(cfg, "ecmsa_sqrt_divisor", False),
+                     "compressed_stride": (
+                         max(1, int(cfg.seq_len) // max(1, int(getattr(cfg, "compressed_windows", 8))))
+                         if getattr(cfg, "ecmsa_fixed_stride", False) else None
+diff --git a/helix_lm/nodes.py b/helix_lm/nodes.py
+index 745a2d6..33e3da1 100644
+--- a/helix_lm/nodes.py
++++ b/helix_lm/nodes.py
+@@ -122,6 +122,9 @@ class _ECMSAMemoryBase(HeteroNode):
+         episodic_rehearsal_replicas: int = 4,
+         episodic_rehearsal_noise_std: float = 0.05,
+         attn_dropout_resample_per_loop: bool = True,
++        qk_norm: bool = True,
++        write_norm: bool = False,
++        sqrt_divisor: bool = False,
+     ):
+         super().__init__(d_model)
+         if d_model % n_heads != 0:
+@@ -169,6 +172,9 @@ class _ECMSAMemoryBase(HeteroNode):
+         # resample-every-loop behaviour, so default numerics are unchanged;
+         # False draws one mask per forward and reuses it in every loop.
+         self.attn_dropout_resample_per_loop = bool(attn_dropout_resample_per_loop)
++        self.qk_norm = bool(qk_norm)
++        self.write_norm_enabled = bool(write_norm)
++        self.sqrt_divisor = bool(sqrt_divisor)
+         self._loop_dropout_mask = None
+ 
+         Dc = compressed_dim if compressed_dim is not None else max(1, d_model // 2)
+@@ -215,10 +221,13 @@ class _ECMSAMemoryBase(HeteroNode):
+             torch.randn(self.memory_slots, Dc, generator=torch.Generator().manual_seed(0x5107)) * 0.02,
+             persistent=False,
+         )
+-        self.pool_q_norm = RMSNorm(self.compressed_head_dim)
+-        self.pool_k_norm = RMSNorm(self.compressed_head_dim)
+-        self.update_q_norm = RMSNorm(self.compressed_head_dim)
+-        self.update_k_norm = RMSNorm(self.compressed_head_dim)
++        if self.qk_norm:
++            self.pool_q_norm = RMSNorm(self.compressed_head_dim)
++            self.pool_k_norm = RMSNorm(self.compressed_head_dim)
++            self.update_q_norm = RMSNorm(self.compressed_head_dim)
++            self.update_k_norm = RMSNorm(self.compressed_head_dim)
++        if self.write_norm_enabled:
++            self.write_norm = RMSNorm(Dc)
+ 
+         # V independent content-addressed reads from the same memory bank.
+         self.read_q = nn.ModuleList([nn.Linear(Dc, Dc) for _ in range(self.compressed_views)])
+@@ -458,8 +467,9 @@ class _ECMSAMemoryBase(HeteroNode):
+         q = self.pool_query.view(1, self.memory_slots, self.compressed_heads,
+                                  self.compressed_head_dim).expand(N, -1, -1, -1)
+         q = q.transpose(1, 2).contiguous()
+-        k = self.pool_k_norm(k)
+-        q = self.pool_q_norm(q)
++        if self.qk_norm:
++            k = self.pool_k_norm(k)
++            q = self.pool_q_norm(q)
+         query_valid = block_has[:, None].expand(N, self.memory_slots)
+         out = self._safe_attention(q, k, v, None, valid, query_valid)
+         out = out.transpose(1, 2).reshape(N, self.memory_slots, Dc)
+@@ -477,8 +487,9 @@ class _ECMSAMemoryBase(HeteroNode):
+         k, v = kv.unbind(2)
+         k = k.transpose(1, 2).contiguous()
+         v = v.transpose(1, 2).contiguous()
+-        k = self.update_k_norm(k)
+-        q = self.update_q_norm(q)
++        if self.qk_norm:
++            k = self.update_k_norm(k)
++            q = self.update_q_norm(q)
+         key_valid = has[:, None].expand(B, self.memory_slots)
+         delta = self._safe_attention(q, k, v, None, key_valid, next_valid)
+         delta = delta.transpose(1, 2).reshape(B, self.memory_slots, Dc)
+@@ -519,7 +530,12 @@ class _ECMSAMemoryBase(HeteroNode):
+         weights = block_has.to(summaries.dtype)
+         count = weights.sum(dim=1)
+         S = (summaries * weights[:, :, None, None]).sum(dim=1)
+-        S = S / count.clamp_min(1.0)[:, None, None]
++        if self.sqrt_divisor:
++            S = S / count.clamp_min(1.0).sqrt()[:, None, None]
++        else:
++            S = S / count.clamp_min(1.0)[:, None, None]
++        if self.write_norm_enabled:
++            S = self.write_norm(S)
+         return S, count > 0
+ 
+     def _hot_history(self, z, hot):
+@@ -581,8 +597,9 @@ class _ECMSAMemoryBase(HeteroNode):
+                 k, v = kv.unbind(2)
+                 k = k.transpose(1, 2).contiguous()
+                 v = v.transpose(1, 2).contiguous()
+-                k = self.update_k_norm(k)
+-                q = self.update_q_norm(q)
++                if self.qk_norm:
++                    k = self.update_k_norm(k)
++                    q = self.update_q_norm(q)
+                 key_valid = has[:, None].expand(B, self.memory_slots)
+                 delta = self._safe_attention(q, k, v, None, key_valid, next_valid)
+                 delta = delta.transpose(1, 2).reshape(B, self.memory_slots, Dc)
