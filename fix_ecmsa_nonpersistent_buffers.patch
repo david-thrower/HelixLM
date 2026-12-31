@@ -1,0 +1,84 @@
+diff --git a/helix_lm/hf_model.py b/helix_lm/hf_model.py
+index 860ba06..3a6ae4b 100644
+--- a/helix_lm/hf_model.py
++++ b/helix_lm/hf_model.py
+@@ -240,6 +240,23 @@ class HelixForCausalLM(HelixPreTrainedModel, GenerationMixin):
+             # If using standard Linear but config says tie, share the weight
+             self.lm_head.weight = self.model.embed.weight
+ 
++    @classmethod
++    def from_pretrained(cls, pretrained_model_name_or_path, *model_args, **kwargs):
++        """Load weights, then repair deterministic non-persistent ECMSA buffers.
++
++        Older checkpoints omit slot_embed and episodic_rehearsal_noise
++        (persistent=False); some transformers loading paths leave those
++        buffers uninitialized. Recompute them from their fixed seeds after load.
++        """
++        model = super().from_pretrained(
++            pretrained_model_name_or_path, *model_args, **kwargs
++        )
++        for module in model.modules():
++            repair = getattr(module, "_repair_runtime_buffers", None)
++            if callable(repair):
++                repair()
++        return model
++
+     def forward(
+         self,
+         input_ids: Optional[torch.Tensor] = None,
+diff --git a/helix_lm/nodes.py b/helix_lm/nodes.py
+index 33e3da1..18b6465 100644
+--- a/helix_lm/nodes.py
++++ b/helix_lm/nodes.py
+@@ -198,7 +198,7 @@ class _ECMSAMemoryBase(HeteroNode):
+                 Dc,
+                 generator=generator,
+             )
+-            self.register_buffer("episodic_rehearsal_noise", noise, persistent=False)
++            self.register_buffer("episodic_rehearsal_noise", noise, persistent=True)
+ 
+         # Exact-local attention in Strategy 1; conditioned block MHA in Strategy 2.
+         self.qkv_proj = nn.Linear(d_model, 3 * d_model)
+@@ -219,7 +219,7 @@ class _ECMSAMemoryBase(HeteroNode):
+         self.register_buffer(
+             "slot_embed",
+             torch.randn(self.memory_slots, Dc, generator=torch.Generator().manual_seed(0x5107)) * 0.02,
+-            persistent=False,
++            persistent=True,
+         )
+         if self.qk_norm:
+             self.pool_q_norm = RMSNorm(self.compressed_head_dim)
+@@ -308,6 +308,33 @@ class _ECMSAMemoryBase(HeteroNode):
+                 if block[-1].bias is not None:
+                     nn.init.zeros_(block[-1].bias)
+ 
++    def _repair_runtime_buffers(self):
++        """Deterministically restore non-persistent buffers after Hub loading.
++
++        slot_embed and episodic_rehearsal_noise are fixed constants (never
++        trained) and were originally registered persistent=False, so they are
++        absent from older model.safetensors files. Some transformers loading
++        paths leave them uninitialized; recomputing them from their seeds is
++        exact and safe.
++        """
++        with torch.no_grad():
++            self.slot_embed.copy_(
++                (torch.randn(
++                    self.memory_slots,
++                    self.compressed_dim,
++                    generator=torch.Generator().manual_seed(0x5107),
++                ) * 0.02).to(self.slot_embed)
++            )
++            if hasattr(self, "episodic_rehearsal_noise"):
++                self.episodic_rehearsal_noise.copy_(
++                    torch.randn(
++                        self.episodic_rehearsal_replicas,
++                        self.memory_block,
++                        self.compressed_dim,
++                        generator=torch.Generator().manual_seed(0xECA51C),
++                    ).to(self.episodic_rehearsal_noise)
++                )
++
+     @property
+     def compressed_qkv_ffn_mode(self) -> str:
+         if not self.compressed_qkv_ffn:

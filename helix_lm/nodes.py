@@ -198,7 +198,7 @@ class _ECMSAMemoryBase(HeteroNode):
                 Dc,
                 generator=generator,
             )
-            self.register_buffer("episodic_rehearsal_noise", noise, persistent=False)
+            self.register_buffer("episodic_rehearsal_noise", noise, persistent=True)
 
         # Exact-local attention in Strategy 1; conditioned block MHA in Strategy 2.
         self.qkv_proj = nn.Linear(d_model, 3 * d_model)
@@ -219,7 +219,7 @@ class _ECMSAMemoryBase(HeteroNode):
         self.register_buffer(
             "slot_embed",
             torch.randn(self.memory_slots, Dc, generator=torch.Generator().manual_seed(0x5107)) * 0.02,
-            persistent=False,
+            persistent=True,
         )
         if self.qk_norm:
             self.pool_q_norm = RMSNorm(self.compressed_head_dim)
@@ -307,6 +307,33 @@ class _ECMSAMemoryBase(HeteroNode):
                 nn.init.zeros_(block[-1].weight)
                 if block[-1].bias is not None:
                     nn.init.zeros_(block[-1].bias)
+
+    def _repair_runtime_buffers(self):
+        """Deterministically restore non-persistent buffers after Hub loading.
+
+        slot_embed and episodic_rehearsal_noise are fixed constants (never
+        trained) and were originally registered persistent=False, so they are
+        absent from older model.safetensors files. Some transformers loading
+        paths leave them uninitialized; recomputing them from their seeds is
+        exact and safe.
+        """
+        with torch.no_grad():
+            self.slot_embed.copy_(
+                (torch.randn(
+                    self.memory_slots,
+                    self.compressed_dim,
+                    generator=torch.Generator().manual_seed(0x5107),
+                ) * 0.02).to(self.slot_embed)
+            )
+            if hasattr(self, "episodic_rehearsal_noise"):
+                self.episodic_rehearsal_noise.copy_(
+                    torch.randn(
+                        self.episodic_rehearsal_replicas,
+                        self.memory_block,
+                        self.compressed_dim,
+                        generator=torch.Generator().manual_seed(0xECA51C),
+                    ).to(self.episodic_rehearsal_noise)
+                )
 
     @property
     def compressed_qkv_ffn_mode(self) -> str:
