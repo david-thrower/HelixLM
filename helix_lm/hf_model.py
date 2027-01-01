@@ -240,23 +240,6 @@ class HelixForCausalLM(HelixPreTrainedModel, GenerationMixin):
             # If using standard Linear but config says tie, share the weight
             self.lm_head.weight = self.model.embed.weight
 
-    @classmethod
-    def from_pretrained(cls, pretrained_model_name_or_path, *model_args, **kwargs):
-        """Load weights, then repair deterministic non-persistent ECMSA buffers.
-
-        Older checkpoints omit slot_embed and episodic_rehearsal_noise
-        (persistent=False); some transformers loading paths leave those
-        buffers uninitialized. Recompute them from their fixed seeds after load.
-        """
-        model = super().from_pretrained(
-            pretrained_model_name_or_path, *model_args, **kwargs
-        )
-        for module in model.modules():
-            repair = getattr(module, "_repair_runtime_buffers", None)
-            if callable(repair):
-                repair()
-        return model
-
     def forward(
         self,
         input_ids: Optional[torch.Tensor] = None,

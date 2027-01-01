@@ -2,6 +2,7 @@
 import math
 
 import torch
+from safetensors import safe_open
 
 from helix_lm.config import HelixConfig
 from helix_lm.hf_model import HelixForCausalLM
@@ -211,3 +212,35 @@ def test_generic_init_restored_for_unmarked_linears():
     assert not getattr(mamba.in_proj, "_custom_init", False)
     assert torch.allclose(
         mamba.dt_proj.bias.detach(), torch.full_like(mamba.dt_proj.bias, math.log(0.5)))
+
+
+def test_persistent_ecmsa_buffers_round_trip_without_repair(tmp_path):
+    model = HelixForCausalLM(_tiny_cfg(96, True))
+    nodes = _ecmsa_nodes(model)
+    assert nodes
+    with torch.no_grad():
+        for index, node in enumerate(nodes):
+            node.slot_embed.fill_(0.125 + index)
+            node.episodic_rehearsal_noise.fill_(-0.25 - index)
+
+    model.save_pretrained(tmp_path)
+    with safe_open(str(tmp_path / "model.safetensors"), framework="pt") as handle:
+        keys = set(handle.keys())
+    assert sum(key.endswith("slot_embed") for key in keys) == len(nodes)
+    assert sum(
+        key.endswith("episodic_rehearsal_noise") for key in keys
+    ) == len(nodes)
+
+    loaded, _ = HelixForCausalLM.from_pretrained(
+        tmp_path, output_loading_info=True
+    )
+    for expected, actual in zip(nodes, _ecmsa_nodes(loaded)):
+        torch.testing.assert_close(
+            actual.slot_embed, expected.slot_embed, rtol=0, atol=0
+        )
+        torch.testing.assert_close(
+            actual.episodic_rehearsal_noise,
+            expected.episodic_rehearsal_noise,
+            rtol=0,
+            atol=0,
+        )

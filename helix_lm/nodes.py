@@ -308,33 +308,6 @@ class _ECMSAMemoryBase(HeteroNode):
                 if block[-1].bias is not None:
                     nn.init.zeros_(block[-1].bias)
 
-    def _repair_runtime_buffers(self):
-        """Deterministically restore non-persistent buffers after Hub loading.
-
-        slot_embed and episodic_rehearsal_noise are fixed constants (never
-        trained) and were originally registered persistent=False, so they are
-        absent from older model.safetensors files. Some transformers loading
-        paths leave them uninitialized; recomputing them from their seeds is
-        exact and safe.
-        """
-        with torch.no_grad():
-            self.slot_embed.copy_(
-                (torch.randn(
-                    self.memory_slots,
-                    self.compressed_dim,
-                    generator=torch.Generator().manual_seed(0x5107),
-                ) * 0.02).to(self.slot_embed)
-            )
-            if hasattr(self, "episodic_rehearsal_noise"):
-                self.episodic_rehearsal_noise.copy_(
-                    torch.randn(
-                        self.episodic_rehearsal_replicas,
-                        self.memory_block,
-                        self.compressed_dim,
-                        generator=torch.Generator().manual_seed(0xECA51C),
-                    ).to(self.episodic_rehearsal_noise)
-                )
-
     @property
     def compressed_qkv_ffn_mode(self) -> str:
         if not self.compressed_qkv_ffn:
