@@ -151,52 +151,125 @@ python smoke_test.py
 python quick_demo_cpu.py
 ```
 
-## HuggingFace Integration and a clean, configurable model training API with no monkey patching required.
+## HuggingFace integration
+
+This minimal example shows the document-aware SFT path. See
+`docs/training/BRANCH62_PRETRAIN_HANDOFF.md` for indexed pretraining and its
+exact sample-order, recovery, checkpoint, and MLflow contracts.
 
 ```python
-from helix_lm import HelixConfig, HelixForCausalLM, HelixTokenizer
-
-cfg = HelixConfig.small_v2(vocab_size=50257)
+from helix_lm import HelixConfig, HelixForCausalLM, HelixTokenizer, Trainer
 
 tokenizer = HelixTokenizer("gpt2")
+cfg = HelixConfig.small_v2(
+    vocab_size=tokenizer.vocab_size,
+    seq_len=64,
+    batch_size=2,
+    epochs=1,
+)
 
 cfg.pad_token_id = tokenizer.pad_token_id
 cfg.eos_token_id = tokenizer.eos_token_id
 cfg.bos_token_id = tokenizer.bos_token_id
 model = HelixForCausalLM(cfg)
 
-stage_output_dir = str(OUTPUT_DIR / f"stage{stage_num}")
 trainer = Trainer(
-        model=model,
-        cfg=cfg,
-        train_texts=train_texts, # List[str] - will be correctly chunked, batched, collated, padded, etc automatically.
-        val_texts=val_texts, # List[str] - will be correctly chunked, batched, collated, padded, etc automatically.
-        tokenizer=tokenizer,
-        output_dir=stage_output_dir,
-        grad_accum_steps=GRAD_ACCUM,
-        use_amp=USE_AMP,
-        amp_dtype=AMP_DTYPE,
-        min_tail_len=SEQ_LEN // 4,
-        verbose=True,
+    model=model,
+    cfg=cfg,
+    train_texts=["First training document.", "Second training document."],
+    val_texts=["Held-out validation document."],
+    tokenizer=tokenizer,
+    output_dir="./sft-checkpoints",
+    grad_accum_steps=1,
+    use_amp=False,
+    min_tail_len=16,
 )
-history = trainer.train(num_epochs=1) # Often grocks on 1 epoch.
+history = trainer.train(num_epochs=1)
 
 # Save/load in standard HF format
 model.save_pretrained("./my-helix-model")
-tokenizer._backend.save_pretrained("./my-helix-model")
+tokenizer.save_pretrained("./my-helix-model")
 
 # Load later with standard transformers Auto classes
 from transformers import AutoModelForCausalLM, AutoTokenizer
 model = AutoModelForCausalLM.from_pretrained("./my-helix-model")
 tokenizer = AutoTokenizer.from_pretrained("./my-helix-model")
 
-model_id = f"{your-hf-username}/your-repo-id"
-model.push_to_hub(model_id)
+# Optional publication: authenticate first, and push only after the local
+# save_pretrained output above exists and has been read back.
+# model.push_to_hub("your-hf-username/your-repo-id")
 ```
 
 ---
 
 ## Training
+
+### Continuous pretraining with a globally ordered disk-backed store
+
+Full-corpus causal pretraining uses `PretrainTrainer` with an EOS-joined,
+non-overlapping sample store and a persisted epoch permutation. This is separate
+from the document-aware SFT behavior of `Trainer`.
+
+The normal API accepts a Hugging Face `IterableColumn` as `train_texts` and
+compiles or reuses the verified store automatically:
+
+```python
+from datasets import load_dataset
+from helix_lm import PretrainTrainer
+
+texts = load_dataset(
+    "codelion/sutra-10B",
+    revision="415549cff1a92b69df8b88c6108faa6097457068",
+    split="train",
+    streaming=True,
+)["text"]
+
+trainer = PretrainTrainer(
+    model=model,
+    cfg=cfg,
+    tokenizer=tokenizer,
+    train_texts=texts,
+    pretrain_store_dir="./pretrain_store",
+    pretrain_source={
+        "dataset": "codelion/sutra-10B",
+        "revision": "415549cff1a92b69df8b88c6108faa6097457068",
+        "split": "train",
+        "text_column": "text",
+        "tokenizer": "gpt2",
+    },
+)
+```
+
+The trainer owns compilation; callers do not need a separate preprocessing
+script. For long-lived full-corpus runs, pass an explicit
+`pretrain_store_dir` so the verified store can be reused and audited.
+
+See `docs/training/BRANCH62_PRETRAIN_HANDOFF.md` for the canonical launcher,
+comparison profiles, exact resume boundary, and MLflow metric vocabulary.
+
+Run the independent fixture equivalence court with:
+
+```bash
+python pretrain_data_court.py
+```
+
+After training is idle, replay the complete compiled store and enforce the
+Branch 60 storage-throughput floor with:
+
+```bash
+python pretrain_data_court.py \
+  --sample-store /data/sutra-gpt2-t1024 \
+  --permutation /data/sutra-gpt2-t1024/permutations/epoch-0000-seed-42.u32 \
+  --batch-size 2 \
+  --num-workers 4 \
+  --output /path/to/pretrain-data-court-terminal.json
+```
+
+The full-store court compares every observed sample ID with the persisted
+permutation, rejects duplicates or omissions, verifies labels and masks, binds
+ordered token and sample-ID roots, and reports measured storage-only sample and
+causal-target throughput. Run it outside an active training window so the
+measurement does not perturb the model run it is meant to qualify.
 
 ### Document-Aware Chunking
 

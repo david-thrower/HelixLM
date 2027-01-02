@@ -1,5 +1,15 @@
 """
 HelixGraph: Biological brain-inspired heterogeneous graph executor.
+
+REMEDIATION (2026-08-22):
+  - Issue 5: removed root-node cache pre-population so the first multi-scale
+    node (and every root computation node) actually executes with raw x.
+  - Issue 6: stopped passing output_ffn_dim to ErrorCorrectingMultiScaleAttnNode.
+  - Passes new compressed-branch params (compressed_views, compressed_dim,
+    compressed_heads, strict_nan_check) to the multi-scale node.
+  - Passes compressed_qkv_ffn / compressed_ffn_dim to the multi-scale
+    node; a None compressed_ffn_dim resolves to round(ffn_expansion * Dc)
+    so the ablation matches the trailing SwiGLU width ratio by default.
 """
 import math
 import random
@@ -13,7 +23,8 @@ import torch.nn.functional as F
 from .config import HelixConfig
 from .nodes import (
     HeteroNode, LinearAttnNode, FullAttnNode, DenseNode,
-    SwiGLUNode, SSMNode, Mamba2Node, GateNode, TitansMemoryNode, RMSNorm
+    SwiGLUNode, SSMNode, Mamba2Node, GateNode, TitansMemoryNode,
+    RMSNorm, ErrorCorrectingMultiScaleAttnNode
 )
 
 
@@ -88,6 +99,16 @@ class HelixGraph(nn.Module):
 
             self.graph[name] = preds
 
+        # Size gate mixing weights from the ACTUAL wiring. n_preds=len(column)
+        # from _build_node_spec is only a guess: random vertical/lateral draws
+        # can leave a gate with a single predecessor (softmax over one logit is
+        # identically 1 -> dead weights) or with more predecessors than n_preds
+        # (weights[:n] truncation silently dropped the extras via zip).
+        for name, preds in self.graph.items():
+            node = self.nodes[name]
+            if isinstance(node, GateNode):
+                node.set_n_preds(max(1, len(preds)))
+
         # Merge layers for multi-predecessor non-gate nodes
         self.merges = nn.ModuleDict()
         self.merge_norms = nn.ModuleDict()
@@ -119,20 +140,84 @@ class HelixGraph(nn.Module):
         np.random.set_state(_numpy_rng)
         # ────────────────────────────────────────────────────────────
 
+    @staticmethod
+    def _compressed_ffn_dim(cfg) -> Optional[int]:
+        """Resolve compressed_ffn_dim for the q/k/v FFN ablation.
+
+        An explicit cfg.compressed_ffn_dim wins. When None and the ablation
+        is enabled, fall back to round(ffn_expansion * Dc) so the inserted
+        blocks match the trailing SwiGLU width ratio, keeping capacity out
+        of the ablation comparison. When the ablation is off, pass None
+        (no FFN blocks are built; node-level default is irrelevant).
+        """
+        explicit = getattr(cfg, "compressed_ffn_dim", None)
+        if explicit is not None:
+            return explicit
+        if not getattr(cfg, "compressed_qkv_ffn", False):
+            return None
+        dc = getattr(cfg, "compressed_dim", None) or max(1, cfg.d_model // 2)
+        return max(1, int(round(getattr(cfg, "ffn_expansion", 2.0) * dc)))
+
     def _build_node_spec(self) -> List[List[Tuple[str, dict]]]:
-        # ... (unchanged — omitted for brevity but keep the existing implementation)
         cfg = self.cfg
         spec = []
         for ci in range(cfg.n_columns):
             column = []
             use_full_attn = False
+            use_multi_scale = False
             if cfg.attention_mode == "full":
                 use_full_attn = True
             elif cfg.attention_mode == "hybrid":
                 use_full_attn = (ci % cfg.hybrid_full_attention_interval == 0)
+            elif cfg.attention_mode == "multi_scale_windowed":
+                use_multi_scale = True
 
             attn_drop = getattr(cfg, 'attn_dropout', cfg.dropout)
-            if use_full_attn:
+            if use_multi_scale:
+                column.append(("error_correcting_multi_scale_attn", {
+                    "d_model": cfg.d_model,
+                    "n_heads": cfg.n_heads,
+                    "local_window": getattr(cfg, "local_window", 64),
+                    "coarse_window": getattr(cfg, "coarse_window", 128),
+                    "compressed_windows": getattr(cfg, "compressed_windows", 8),
+                    "compressed_views": getattr(cfg, "compressed_views", 8),
+                    "compressed_dim": getattr(cfg, "compressed_dim", None),
+                    "compressed_heads": getattr(cfg, "compressed_heads", None),
+                    "corrector_dim": getattr(cfg, "corrector_dim", None),
+                    "consensus_type": getattr(cfg, "consensus_type", "cosine"),
+                    "corrector_type": getattr(cfg, "corrector_type", "ffn"),
+                    "dropout": cfg.dropout,
+                    "attn_dropout": attn_drop,
+                    # F6: explicit switch; default True keeps released checkpoints'
+                    # dropout semantics identical.
+                    "attn_dropout_resample_per_loop": getattr(
+                        cfg, "attn_dropout_resample_per_loop", True),
+                    "strict_nan_check": getattr(cfg, "strict_nan_check", True),
+                    "qk_norm": getattr(cfg, "ecmsa_qk_norm", True),
+                    "write_norm": getattr(cfg, "ecmsa_write_norm", False),
+                    "sqrt_divisor": getattr(cfg, "ecmsa_sqrt_divisor", False),
+                    "compressed_stride": (
+                        max(1, int(cfg.seq_len) // max(1, int(getattr(cfg, "compressed_windows", 8))))
+                        if getattr(cfg, "ecmsa_fixed_stride", False) else None
+                    ),
+                    "use_rope": getattr(cfg, "use_rope", False),
+                    "rope_theta": getattr(cfg, "rope_theta", 10000.0),
+                    "compressed_qkv_ffn": getattr(cfg, "compressed_qkv_ffn", False),
+                    "compressed_ffn_dim": self._compressed_ffn_dim(cfg),
+                    "compressed_qkv_ffn_residual": getattr(
+                        cfg, "compressed_qkv_ffn_residual", False),
+                    "compressed_qkv_ffn_prenorm": getattr(
+                        cfg, "compressed_qkv_ffn_prenorm", False),
+                    "episodic_hot_cache": getattr(cfg, "episodic_hot_cache", False),
+                    "episodic_hot_blocks": getattr(cfg, "episodic_hot_blocks", 1),
+                    "episodic_rehearsal_history": getattr(
+                        cfg, "episodic_rehearsal_history", 10),
+                    "episodic_rehearsal_replicas": getattr(
+                        cfg, "episodic_rehearsal_replicas", 4),
+                    "episodic_rehearsal_noise_std": getattr(
+                        cfg, "episodic_rehearsal_noise_std", 0.05),
+                }))
+            elif use_full_attn:
                 column.append(("full_attn", {
                     "d_model": cfg.d_model, "n_heads": cfg.n_heads,
                     "dropout": cfg.dropout, "use_rope": cfg.use_rope,
@@ -145,9 +230,19 @@ class HelixGraph(nn.Module):
                     "attn_dropout": attn_drop,
                 }))
 
-            column.append(("swiglu", {
-                "d_model": cfg.d_model, "expansion": cfg.ffn_expansion, "dropout": cfg.dropout,
-            }))
+            if getattr(cfg, "honor_nodes_per_column", False):
+                if cfg.use_ssm or cfg.use_titans_memory:
+                    raise ValueError(
+                        "honor_nodes_per_column=True fixes the node count per column; "
+                        "disable use_ssm/use_titans_memory or turn the flag off")
+                # attention counts as one processing node, the rest are SwiGLU
+                n_ffn = max(1, int(cfg.nodes_per_column[ci]) - 1)
+            else:
+                n_ffn = 1
+            for _ in range(n_ffn):
+                column.append(("swiglu", {
+                    "d_model": cfg.d_model, "expansion": cfg.ffn_expansion, "dropout": cfg.dropout,
+                }))
 
             if cfg.use_ssm:
                 if hasattr(cfg, 'ssm_d_state') and cfg.ssm_d_state >= 64:
@@ -200,6 +295,8 @@ class HelixGraph(nn.Module):
             return TitansMemoryNode(**ncfg)
         elif ntype == "gate":
             return GateNode(**ncfg)
+        elif ntype == "error_correcting_multi_scale_attn":
+            return ErrorCorrectingMultiScaleAttnNode(**ncfg)
         raise ValueError(f"Unknown node type: {ntype}")
 
     def _topsort(self) -> List[str]:
@@ -229,14 +326,14 @@ class HelixGraph(nn.Module):
         new_states = {}
         cache: Dict[str, torch.Tensor] = {}
 
-        for name in self.nodes:
-            if not self.graph[name]:
-                if not isinstance(self.nodes[name], (SSMNode, Mamba2Node, TitansMemoryNode)):
-                    cache[name] = x
+        # Issue 5: REMOVED root-node cache pre-population.
+        # Previously, every non-stateful root node was cached with raw x, which
+        # caused the execution loop to skip it (``if name in cache: continue``).
+        # The first multi-scale node in column 0 was therefore instantiated and
+        # counted in parameters but never forwarded. Root nodes now execute with
+        # merged = x via the ``len(feats) == 0`` branch below.
 
         for name in self.order:
-            if name in cache:
-                continue
             preds = self.graph[name]
             if not preds:
                 feats = []

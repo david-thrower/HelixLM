@@ -45,6 +45,9 @@ class ACTHalting(nn.Module):
         self.halt = nn.Linear(dim, 1)
         self.threshold = threshold
         nn.init.xavier_uniform_(self.halt.weight)
+        if self.halt.bias is not None:
+            nn.init.zeros_(self.halt.bias)
+        self.halt._custom_init = True
 
     def forward(self, h: torch.Tensor):
         return torch.sigmoid(self.halt(h)).squeeze(-1)
@@ -82,18 +85,28 @@ class HelixRecurrentBlock(nn.Module):
         h_out = torch.zeros_like(h)
         cum_p = torch.zeros(B, T, device=device)
         halted = torch.zeros(B, T, device=device, dtype=torch.bool)
-        node_states = {}
 
         for t in range(self.cfg.n_loops):
             h_loop = loop_index_embedding(h, t, self.loop_dim)
             combined = self.norm(h_loop + e)
-            trans_out, node_states = self.graph(combined, states=node_states, attention_mask=attention_mask, cca_step=cca_step)
+            # Fresh node state every loop: a stateful node (Titans memory, SSM,
+            # Mamba-2) ends a loop holding a summary of the WHOLE sequence; seeding
+            # the next loop with it let position 0 see future tokens.
+            trans_out, _ = self.graph(combined, states={}, attention_mask=attention_mask, cca_step=cca_step)
             h = self.injection(h, e, trans_out)
             p = self.act(h)
 
             still = ~halted
             rem = (1.0 - cum_p).clamp(min=0)
-            weight = torch.where(cum_p + p >= self.cfg.act_threshold, rem, p)
+            if t == self.cfg.n_loops - 1:
+                # Standard ACT: on the final loop, assign the remainder so every
+                # token's weights sum to exactly 1. Without this, tokens that
+                # never reach the threshold keep total weight cum_p < 1 and
+                # their output is silently scaled down (magnitude depends on
+                # n_loops).
+                weight = rem
+            else:
+                weight = torch.where(cum_p + p >= self.cfg.act_threshold, rem, p)
             weight = weight * still.float()
             h_out = h_out + weight.unsqueeze(-1) * h
             cum_p = cum_p + p * still.float()
