@@ -198,7 +198,7 @@ class _ECMSAMemoryBase(HeteroNode):
                 Dc,
                 generator=generator,
             )
-            self.register_buffer("episodic_rehearsal_noise", noise, persistent=False)
+            self.register_buffer("episodic_rehearsal_noise", noise, persistent=True)
 
         # Exact-local attention in Strategy 1; conditioned block MHA in Strategy 2.
         self.qkv_proj = nn.Linear(d_model, 3 * d_model)
@@ -219,7 +219,7 @@ class _ECMSAMemoryBase(HeteroNode):
         self.register_buffer(
             "slot_embed",
             torch.randn(self.memory_slots, Dc, generator=torch.Generator().manual_seed(0x5107)) * 0.02,
-            persistent=False,
+            persistent=True,
         )
         if self.qk_norm:
             self.pool_q_norm = RMSNorm(self.compressed_head_dim)
